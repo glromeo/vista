@@ -1,0 +1,169 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <script>console.log(">>>", JSON.stringify(window.chrome.app))</script>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Vista WebView</title>
+    <link rel="stylesheet" href="style.css">
+    <style>
+        body {
+            padding-top: 0;
+        }
+
+        .titlebar {
+            position: fixed;
+            top: 0;
+            left: 0;
+            width: 100vw;
+            height: 28px;
+            display: none;
+            flex-direction: row;
+            align-items: center;
+            background-color: white;
+        }
+
+        .titlebar .title {
+            cursor: pointer;
+            user-select: none;
+            padding: 4px 16px;
+            font-weight: bold;
+            position: relative;
+        }
+
+        .titlebar .title[drag] {
+            cursor: grabbing;
+        }
+
+        .titlebar .title:before {
+            content: '';
+            position: absolute;
+            top: -1px;
+            right: 0px;
+            width: 14px;
+            height: 15px;
+            border-top-right-radius: 10px;
+            border-right: 1px solid gray;
+            border-top: 1px solid gray;
+            box-shadow: 2px -1px 2px -1px rgba(0, 0, 0, 0.166);
+        }
+
+        .titlebar .title:after {
+            content: '';
+            position: absolute;
+            top: 12px;
+            right: -14px;
+            width: 14px;
+            height: 17px;
+            border-bottom-left-radius: 10px;
+            border-left: 1px solid gray;
+            border-bottom: 1px solid gray;
+            box-shadow: inset 2px -1px 2px -1px rgba(0, 0, 0, 0.166);
+        }
+
+        .titlebar .fill {
+            flex-grow: 1;
+        }
+
+        .titlebar .icon {
+            cursor: pointer;
+            fill: none;
+            stroke: #888;
+            width: 20px;
+            height: 20px;
+            margin: 4px;
+            display: block;
+            transition: stroke ease-in 0.25s;
+        }
+
+        .titlebar .icon:active {
+            stroke: #000 !important;
+        }
+
+        .titlebar .minus:hover {
+            stroke: #08e;
+        }
+
+        .titlebar .plus:hover {
+            stroke: #4b0;
+        }
+
+        .titlebar .close:hover {
+            stroke: #d40;
+        }
+    </style>
+    <script type="text/javascript">
+        if (window.chrome.app.isFloating) {
+            const styleSheet = document.styleSheets[1];
+            styleSheet.insertRule(`body{padding-top:28px;}`, styleSheet.cssRules.length);
+            styleSheet.insertRule(`.titlebar{display:flex;}`, styleSheet.cssRules.length);
+        }
+    </script>
+</head>
+<body>
+<div class="titlebar">
+    <div class="title">Drag Me</div>
+    <div class="fill"></div>
+    <svg class="icon minus" viewBox="0 0 24 24">
+        <path d="M16 12L12 12L8 12" stroke-width="2" stroke-linecap="round"/>
+        <circle cx="12" cy="12" r="10" fill="none" stroke-width="2"/>
+    </svg>
+    <svg class="icon plus" viewBox="0 0 24 24">
+        <path d="M12 8L12 12M12 12L12 16M12 12L16 12M12 12L8 12" stroke-width="2" stroke-linecap="round"/>
+        <circle cx="12" cy="12" r="10" fill="none" stroke-width="2"/>
+    </svg>
+    <!--        <svg class="icon circle" viewBox="0 0 24 24">-->
+    <!--            <circle cx="12" cy="12" r="10" fill="none" stroke-width="2"/>-->
+    <!--        </svg>-->
+    <svg class="icon close" viewBox="0 0 24 24">
+        <path d="M15 15L9 9.00001M15 9L9.00001 15" stroke-width="2" stroke-linecap="round"/>
+        <circle cx="12" cy="12" r="10" stroke-width="2"/>
+    </svg>
+</div>
+<script type="text/javascript">
+    const title = document.querySelector(".title");
+    let dragging = false;
+    title.addEventListener("mousedown", e => {
+        e.stopPropagation();
+        e.currentTarget.setAttribute("drag", "");
+        dragging = true;
+        window.chrome.webview.postMessage({type: "drag:on", payload: {startX: e.screenX, startY: e.screenY}});
+    });
+    title.addEventListener("mouseup", e => {
+        e.stopPropagation();
+        e.currentTarget.removeAttribute("drag");
+        dragging = false;
+        window.chrome.webview.postMessage({type: "drag:off", payload: {endX: e.screenX, endY: e.screenY}});
+    });
+    document.addEventListener("mousemove", e => {
+        if (dragging) {
+            window.chrome.webview.postMessage({type: "drag:move", payload: {x: e.screenX, y: e.screenY}});
+        }
+    });
+
+    const minusBtn = document.querySelector(".minus");
+    minusBtn.addEventListener("click", e => {
+        e.stopPropagation();
+        window.chrome.webview.postMessage({type: "window:minimize"});
+    });
+
+    const plusBtn = document.querySelector(".plus");
+    plusBtn.addEventListener("click", e => {
+        e.stopPropagation();
+        window.chrome.webview.postMessage({type: "window:maximize"});
+    });
+
+    const closeBtn = document.querySelector(".close");
+    closeBtn.addEventListener("click", e => {
+        e.stopPropagation();
+        window.chrome.webview.postMessage({type: "window:close"});
+    });
+</script>
+<div class="container">
+    <h1>Vista WebView</h1>
+    <p>Content served from embedded resources</p>
+    <div id="status"></div>
+</div>
+<script src="app.js"></script>
+</body>
+</html>
