@@ -10,6 +10,11 @@
 
 #include "sync.h"
 
+enum {
+  WM_READY = WM_APP + 1,
+  WM_TASK,
+};
+
 struct Options {
   bool floating = false;
   std::wstring webRoot = L"web";  // Path to web content directory (relative to executable or absolute)
@@ -21,9 +26,9 @@ struct Task {
 };
 
 struct DragInfo {
-  int startMouseX;
-  int startMouseY;
-  RECT startWindowRect;
+  int startX;
+  int startY;
+  RECT startRect;
 };
 
 class WebView {
@@ -38,6 +43,7 @@ class WebView {
   void initProcessContext();
   HWND createWindow(int nWidth, int nHeight);
   HWND hWnd;
+  static LRESULT CALLBACK WndProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lParam);
 
   wil::com_ptr<ICoreWebView2Environment> env;
   wil::com_ptr<ICoreWebView2Controller> ctrl;
@@ -55,6 +61,8 @@ class WebView {
   void setupResourceHandler() const;
 
   mutable std::unique_ptr<DragInfo> dragInfo;
+  void dragStart(int startX, int startY) const;
+  void dragMove(int startX, int startY) const;
 
 public:
   explicit WebView(Options opts = {});

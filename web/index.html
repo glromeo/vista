@@ -9,6 +9,7 @@
     <style>
         body {
             padding-top: 0;
+            /*border: 2px solid red;*/
         }
 
         .titlebar {
@@ -24,15 +25,15 @@
         }
 
         .titlebar .title {
-            cursor: pointer;
+            cursor: auto;
             user-select: none;
             padding: 4px 16px;
             font-weight: bold;
             position: relative;
         }
 
-        .titlebar .title[drag] {
-            cursor: grabbing;
+        .titlebar [dragging] {
+            cursor: auto;
         }
 
         .titlebar .title:before {
@@ -76,6 +77,10 @@
             transition: stroke ease-in 0.25s;
         }
 
+        .titlebar [hidden] {
+            display: none;
+        }
+
         .titlebar .icon:active {
             stroke: #000 !important;
         }
@@ -86,6 +91,10 @@
 
         .titlebar .plus:hover {
             stroke: #4b0;
+        }
+
+        .titlebar .circle:hover {
+            stroke: #cc0;
         }
 
         .titlebar .close:hover {
@@ -112,51 +121,66 @@
         <path d="M12 8L12 12M12 12L12 16M12 12L16 12M12 12L8 12" stroke-width="2" stroke-linecap="round"/>
         <circle cx="12" cy="12" r="10" fill="none" stroke-width="2"/>
     </svg>
-    <!--        <svg class="icon circle" viewBox="0 0 24 24">-->
-    <!--            <circle cx="12" cy="12" r="10" fill="none" stroke-width="2"/>-->
-    <!--        </svg>-->
+    <svg class="icon circle" viewBox="0 0 24 24" hidden>
+        <circle cx="12" cy="12" r="10" fill="none" stroke-width="2"/>
+    </svg>
     <svg class="icon close" viewBox="0 0 24 24">
         <path d="M15 15L9 9.00001M15 9L9.00001 15" stroke-width="2" stroke-linecap="round"/>
         <circle cx="12" cy="12" r="10" stroke-width="2"/>
     </svg>
 </div>
 <script type="text/javascript">
+    const titlebar = document.querySelector(".titlebar");
     const title = document.querySelector(".title");
+    const { webview } = window.chrome;
     let dragging = false;
-    title.addEventListener("mousedown", e => {
+    titlebar.addEventListener("mousedown", e => {
         e.stopPropagation();
-        e.currentTarget.setAttribute("drag", "");
-        dragging = true;
-        window.chrome.webview.postMessage({type: "drag:on", payload: {startX: e.screenX, startY: e.screenY}});
+        if (e.target === titlebar || e.target === title) {
+            e.currentTarget.setAttribute("dragging", "");
+            dragging = true;
+            webview.postMessage({type: "window:dragstart", payload: {startX: e.screenX, startY: e.screenY}});
+        }
     });
-    title.addEventListener("mouseup", e => {
+    titlebar.addEventListener("mouseup", e => {
         e.stopPropagation();
-        e.currentTarget.removeAttribute("drag");
+        e.currentTarget.removeAttribute("dragging");
         dragging = false;
-        window.chrome.webview.postMessage({type: "drag:off", payload: {endX: e.screenX, endY: e.screenY}});
+        webview.postMessage({type: "window:dragend", payload: {endX: e.screenX, endY: e.screenY}});
     });
     document.addEventListener("mousemove", e => {
         if (dragging) {
-            window.chrome.webview.postMessage({type: "drag:move", payload: {x: e.screenX, y: e.screenY}});
+            webview.postMessage({type: "window:drag", payload: {x: e.screenX, y: e.screenY}});
         }
     });
 
     const minusBtn = document.querySelector(".minus");
     minusBtn.addEventListener("click", e => {
         e.stopPropagation();
-        window.chrome.webview.postMessage({type: "window:minimize"});
+        webview.postMessage({type: "window:minimize"});
     });
 
     const plusBtn = document.querySelector(".plus");
+    const circleBtn = document.querySelector(".circle");
+
     plusBtn.addEventListener("click", e => {
         e.stopPropagation();
-        window.chrome.webview.postMessage({type: "window:maximize"});
+        plusBtn.setAttribute("hidden", "");
+        circleBtn.removeAttribute("hidden");
+        webview.postMessage({type: "window:maximize"});
+    });
+
+    circleBtn.addEventListener("click", e => {
+        e.stopPropagation();
+        circleBtn.setAttribute("hidden", "");
+        plusBtn.removeAttribute("hidden");
+        webview.postMessage({type: "window:restore"});
     });
 
     const closeBtn = document.querySelector(".close");
     closeBtn.addEventListener("click", e => {
         e.stopPropagation();
-        window.chrome.webview.postMessage({type: "window:close"});
+        webview.postMessage({type: "window:close"});
     });
 </script>
 <div class="container">

@@ -19,6 +19,7 @@ set(WIL_SDK "${SDK_DIR}/wil")
 add_library(vista
         STATIC
         "${SRC_DIR}/webview.cpp"
+        "${SRC_DIR}/window.cpp"
         "${SRC_DIR}/handlers/resources.cpp"
 )
 
