@@ -14,7 +14,6 @@ int main() {
   // Point to source web/ directory for development
   // For distribution, apps will set their own webRoot
   auto view = new WebView({
-    .floating = true,
     .webRoot = L"D:/Workspace/vista/web"
   });
 

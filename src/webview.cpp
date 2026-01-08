@@ -6,7 +6,6 @@
 #include <shlwapi.h>
 #include <string>
 #include <wrl.h>
-#include <rapidjson/document.h>
 
 using namespace Microsoft::WRL;
 
@@ -30,6 +29,8 @@ struct FNTask : Task {
 WebView::WebView(Options opts) : opts(opts), hWnd(nullptr), env(nullptr), ctrl(nullptr), view(nullptr) {
   initProcessContext();
 
+  opts.webRoot = std::filesystem::absolute(opts.webRoot).wstring();
+
   uiThread = std::thread([this]() {
     uiThreadId = GetCurrentThreadId();
 
@@ -46,15 +47,14 @@ WebView::WebView(Options opts) : opts(opts), hWnd(nullptr), env(nullptr), ctrl(n
       nullptr,
       Callback<ICoreWebView2CreateCoreWebView2EnvironmentCompletedHandler>(
         [this](HRESULT, ICoreWebView2Environment* environment) -> HRESULT {
-          bool floating = this->opts.floating;
-          int nWidth = floating ? 1200 : 800;
-          int nHeight = floating ? 800 : 600;
+          int nWidth = this->opts.width;
+          int nHeight = this->opts.height;
           hWnd = createWindow(nWidth, nHeight);
           if (!hWnd) {
             logger.error("CreateWindow failed");
             return E_FAIL;
           }
-          logger.info("Window created: {}x{} ({})", nWidth, nHeight, floating ? "floating" : "normal");
+          logger.info("Window created: {}x{}", nWidth, nHeight);
           ShowWindow(hWnd, SW_SHOW);
           (env = environment)->CreateCoreWebView2Controller(
             hWnd,
@@ -146,10 +146,6 @@ void WebView::close() {
 //
 ////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////
 
-std::wstring normalizePath(std::wstring path) {
-  std::replace(path.begin(), path.end(), L'\\', L'/');
-  return path;
-}
 
 void WebView::onReady() const {
   wil::com_ptr<ICoreWebView2Settings> settings;
@@ -159,81 +155,10 @@ void WebView::onReady() const {
   settings->put_IsWebMessageEnabled(TRUE);
 
   // Use virtual host mapping for serving local files
-  wil::com_ptr<ICoreWebView2_3> view3 = view.try_query<ICoreWebView2_3>();
-  if (view3) {
-    std::wstring webRoot = std::filesystem::absolute(opts.webRoot).wstring();
-    view3->SetVirtualHostNameToFolderMapping(
-      L"web.local",
-      webRoot.c_str(),
-      COREWEBVIEW2_HOST_RESOURCE_ACCESS_KIND_ALLOW
-    );
-
-    std::wstring script = L"Object.defineProperties(window.chrome.app,{";
-    script += L"isFloating:{enumerable:true,value:";
-    script += opts.floating ? L"true" : L"false";
-    script += L"},";
-    script += L"webRoot:{enumerable:true,value:\"";
-    script += normalizePath(webRoot);
-    script += L"\"}";
-    script += L"});";
-    view->AddScriptToExecuteOnDocumentCreated(script.c_str(), nullptr);
-
-    EventRegistrationToken token;
-
-    view->add_WebMessageReceived(
-      Callback<ICoreWebView2WebMessageReceivedEventHandler>(
-        [this](ICoreWebView2* webview, ICoreWebView2WebMessageReceivedEventArgs* args) -> HRESULT {
-          wil::unique_cotaskmem_string msg;
-          if (args->get_WebMessageAsJson(&msg) == S_OK) {
-            auto txt = msg.get();
-            int utf8len = WideCharToMultiByte(CP_UTF8, 0, txt, -1, nullptr, 0, nullptr, nullptr);
-            std::string json(utf8len - 1, 0);
-            WideCharToMultiByte(CP_UTF8, 0, txt, -1, &json[0], utf8len, nullptr, nullptr);
-
-            rapidjson::Document doc;
-            doc.Parse(json.c_str());
-
-            if (doc.HasMember("type")) {
-              const std::string_view type = doc["type"].GetString();
-              if (type == "window:dragstart") {
-                if (doc.HasMember("payload")) {
-                  const auto& payload = doc["payload"];
-                  if (payload.HasMember("startX") && payload.HasMember("startY")) {
-                    dragStart(payload["startX"].GetInt(), payload["startY"].GetInt());
-                  }
-                }
-              } else if (type == "window:drag") {
-                if (dragInfo && doc.HasMember("payload")) {
-                  const auto& payload = doc["payload"];
-                  if (payload.HasMember("x") && payload.HasMember("y")) {
-                    dragMove(payload["x"].GetInt(), payload["y"].GetInt());
-                  }
-                }
-              } else if (type == "window:dragend") {
-                dragInfo.reset();
-              } else if (type == "window:minimize") {
-                ShowWindow(hWnd, SW_MINIMIZE);
-              } else if (type == "window:maximize") {
-                ShowWindow(hWnd, SW_MAXIMIZE);
-              } else if (type == "window:restore") {
-                ShowWindow(hWnd, SW_RESTORE);
-              } else if (type == "window:close") {
-                PostMessageW(hWnd, WM_CLOSE, 0, 0);
-              }
-            }
-          } else if (args->TryGetWebMessageAsString(&msg) == S_OK) {
-            auto txt = msg.get();
-            if (txt) {
-              logger.debug(std::wstring(L"WebMessage received: ") + txt);
-            }
-          } else {
-            webview->PostWebMessageAsJson(L"{\"type\":\"error\",\"message\":\"type error\"}");
-          }
-          return S_OK;
-        }
-      ).Get(),
-      &token
-    );
+  wil::com_ptr<ICoreWebView2_3> ext = view.try_query<ICoreWebView2_3>();
+  if (ext) {
+    setupWebResources(ext);
+    setupWebInterop(ext);
   }
 
   onResize();

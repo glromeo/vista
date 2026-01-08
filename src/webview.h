@@ -16,7 +16,8 @@ enum {
 };
 
 struct Options {
-  bool floating = false;
+  int width = 800;
+  int height = 600;
   std::wstring webRoot = L"web";  // Path to web content directory (relative to executable or absolute)
 };
 
@@ -51,6 +52,8 @@ class WebView {
 
   void onReady() const;
   void onResize() const;
+  void onJsonWebMessage(const wchar_t* json) const;
+  void onTextWebMessage(const wchar_t* text) const;
   void onClose();
 
   template <typename FN>
@@ -58,7 +61,9 @@ class WebView {
   void processTasks();
   void postWndMsg(UINT msg, WPARAM wp, LPARAM lp);
 
+  void setupWebResources(wil::com_ptr<ICoreWebView2_3> ext) const;
   void setupResourceHandler() const;
+  void setupWebInterop(wil::com_ptr<ICoreWebView2_3> ext) const;
 
   mutable std::unique_ptr<DragInfo> dragInfo;
   void dragStart(int startX, int startY) const;

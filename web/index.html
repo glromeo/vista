@@ -8,8 +8,7 @@
     <link rel="stylesheet" href="style.css">
     <style>
         body {
-            padding-top: 0;
-            /*border: 2px solid red;*/
+            padding-top: 28px;
         }
 
         .titlebar {
@@ -18,7 +17,7 @@
             left: 0;
             width: 100vw;
             height: 28px;
-            display: none;
+            display: flex;
             flex-direction: row;
             align-items: center;
             background-color: white;
@@ -101,13 +100,6 @@
             stroke: #d40;
         }
     </style>
-    <script type="text/javascript">
-        if (window.chrome.app.isFloating) {
-            const styleSheet = document.styleSheets[1];
-            styleSheet.insertRule(`body{padding-top:28px;}`, styleSheet.cssRules.length);
-            styleSheet.insertRule(`.titlebar{display:flex;}`, styleSheet.cssRules.length);
-        }
-    </script>
 </head>
 <body>
 <div class="titlebar">
@@ -132,32 +124,32 @@
 <script type="text/javascript">
     const titlebar = document.querySelector(".titlebar");
     const title = document.querySelector(".title");
-    const { webview } = window.chrome;
+    const { vista } = window.chrome;
     let dragging = false;
     titlebar.addEventListener("mousedown", e => {
         e.stopPropagation();
         if (e.target === titlebar || e.target === title) {
             e.currentTarget.setAttribute("dragging", "");
             dragging = true;
-            webview.postMessage({type: "window:dragstart", payload: {startX: e.screenX, startY: e.screenY}});
+            vista.dragStart(e);
         }
     });
     titlebar.addEventListener("mouseup", e => {
         e.stopPropagation();
         e.currentTarget.removeAttribute("dragging");
         dragging = false;
-        webview.postMessage({type: "window:dragend", payload: {endX: e.screenX, endY: e.screenY}});
+        vista.dragEnd(e);
     });
     document.addEventListener("mousemove", e => {
         if (dragging) {
-            webview.postMessage({type: "window:drag", payload: {x: e.screenX, y: e.screenY}});
+            vista.drag(e);
         }
     });
 
     const minusBtn = document.querySelector(".minus");
     minusBtn.addEventListener("click", e => {
         e.stopPropagation();
-        webview.postMessage({type: "window:minimize"});
+        vista.minimize();
     });
 
     const plusBtn = document.querySelector(".plus");
@@ -167,20 +159,20 @@
         e.stopPropagation();
         plusBtn.setAttribute("hidden", "");
         circleBtn.removeAttribute("hidden");
-        webview.postMessage({type: "window:maximize"});
+        vista.maximize();
     });
 
     circleBtn.addEventListener("click", e => {
         e.stopPropagation();
         circleBtn.setAttribute("hidden", "");
         plusBtn.removeAttribute("hidden");
-        webview.postMessage({type: "window:restore"});
+        vista.restore();
     });
 
     const closeBtn = document.querySelector(".close");
     closeBtn.addEventListener("click", e => {
         e.stopPropagation();
-        webview.postMessage({type: "window:close"});
+        vista.close();
     });
 </script>
 <div class="container">

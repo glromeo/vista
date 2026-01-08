@@ -20,7 +20,8 @@ add_library(vista
         STATIC
         "${SRC_DIR}/webview.cpp"
         "${SRC_DIR}/window.cpp"
-        "${SRC_DIR}/handlers/resources.cpp"
+        "${SRC_DIR}/resources.cpp"
+        "${SRC_DIR}/interop.cpp"
 )
 
 target_include_directories(vista
@@ -32,6 +33,23 @@ target_include_directories(vista
 )
 
 message(STATUS "WIL include path: ${WIL_SDK}/include")
+
+# Embed interop.js as a C++ header
+set(INTEROP_JS_IN "${CMAKE_CURRENT_SOURCE_DIR}/src/interop.js")
+set(INTEROP_JS_OUT "${CMAKE_CURRENT_BINARY_DIR}/generated/interop_js.h")
+add_custom_command(
+        OUTPUT ${INTEROP_JS_OUT}
+        COMMAND ${CMAKE_COMMAND}
+        -DINPUT_FILE=${INTEROP_JS_IN}
+        -DOUTPUT_FILE=${INTEROP_JS_OUT}
+        -P ${CMAKE_CURRENT_SOURCE_DIR}/generate/interop_js.cmake
+        DEPENDS ${INTEROP_JS_IN}
+        COMMENT "Generating interop_js.h from interop.js"
+        VERBATIM
+)
+target_sources(vista PRIVATE ${INTEROP_JS_OUT})
+
+target_include_directories(vista PRIVATE ${CMAKE_CURRENT_BINARY_DIR}/generated)
 
 target_link_libraries(vista
         PRIVATE

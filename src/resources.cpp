@@ -8,6 +8,14 @@
 
 using namespace Microsoft::WRL;
 
+void WebView::setupWebResources(wil::com_ptr<ICoreWebView2_3> ext) const {
+  ext->SetVirtualHostNameToFolderMapping(
+    L"web.local",
+    opts.webRoot.c_str(),
+    COREWEBVIEW2_HOST_RESOURCE_ACCESS_KIND_ALLOW
+  );
+}
+
 constexpr int VIRTUAL_PREFIX_LENGTH = 8; // Length of "vista://"
 
 std::wstring GetRelativePath(const wil::com_ptr<ICoreWebView2WebResourceRequest>& request) {

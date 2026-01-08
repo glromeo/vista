@@ -1,5 +1,5 @@
 
-include(${PROJECT_SOURCE_DIR}/cmake/common_build_flags.cmake)
+include(${PROJECT_SOURCE_DIR}/generate/common_build_flags.cmake)
 
 # All projects need to reference the WIL headers
 include_directories(${PROJECT_SOURCE_DIR}/include)

@@ -1,12 +1,9 @@
 #include "webview.h"
-#include "logger.h"
 #include <filesystem>
 #include <functional>
 #include <mutex>
 #include <shlwapi.h>
-#include <string>
 #include <wrl.h>
-#include <rapidjson/document.h>
 
 using namespace Microsoft::WRL;
 
@@ -65,21 +62,19 @@ HWND WebView::createWindow(int nWidth, int nHeight) {
     return nullptr;
   }
 
-  if (opts.floating) {
-    LONG style = GetWindowLong(hWnd, GWL_STYLE);
-    style &= ~WS_SYSMENU;
-    // style &= ~WS_CAPTION;
-    style |= WS_THICKFRAME;
-    SetWindowLong(hWnd, GWL_STYLE, style);
-    SetWindowPos(hWnd, nullptr, 0, 0, nWidth, nHeight, SWP_FRAMECHANGED | SWP_NOMOVE);
+  LONG style = GetWindowLong(hWnd, GWL_STYLE);
+  style &= ~WS_SYSMENU;
+  // style &= ~WS_CAPTION;
+  style |= WS_THICKFRAME;
+  SetWindowLong(hWnd, GWL_STYLE, style);
+  SetWindowPos(hWnd, nullptr, 0, 0, nWidth, nHeight, SWP_FRAMECHANGED | SWP_NOMOVE);
 
-    MARGINS margins = {-1, -1, -1, -1};
-    DwmExtendFrameIntoClientArea(hWnd, &margins);
+  MARGINS margins = {-1, -1, -1, -1};
+  DwmExtendFrameIntoClientArea(hWnd, &margins);
 
-    // Request rounded corners
-    int corner = DWMWCP_ROUND;
-    DwmSetWindowAttribute(hWnd, DWMWA_WINDOW_CORNER_PREFERENCE, &corner, sizeof(corner));
-  }
+  // Request rounded corners
+  int corner = DWMWCP_ROUND;
+  DwmSetWindowAttribute(hWnd, DWMWA_WINDOW_CORNER_PREFERENCE, &corner, sizeof(corner));
 
   return hWnd;
 }
@@ -97,81 +92,50 @@ LRESULT CALLBACK WebView::WndProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lPa
       );
       return TRUE;
     case WM_NCCALCSIZE:
-      // For floating windows: Adjusts client area by reducing 2px on all sides
+      // Adjusts client area by reducing 2px on all sides
       // Creates the borderless window appearance
-      if (self->opts.floating && wParam == TRUE && lParam != NULL) {
+      if (wParam == TRUE && lParam != NULL) {
         const int borderSize = GetBorderSize(hWnd);
         NCCALCSIZE_PARAMS* pParams = reinterpret_cast<NCCALCSIZE_PARAMS*>(lParam);
         pParams->rgrc[0].top += borderSize;
         pParams->rgrc[0].right -= borderSize;
         pParams->rgrc[0].bottom -= borderSize;
         pParams->rgrc[0].left += borderSize;
-        return 0;
+        return FALSE;
       }
       break;
-    // case WM_GETMINMAXINFO:
-    //   if (self && self->opts.floating) {
-    //       MINMAXINFO* mmi = reinterpret_cast<MINMAXINFO*>(lParam);
-    //       HMONITOR hMonitor = MonitorFromWindow(hWnd, MONITOR_DEFAULTTONEAREST);
-    //       MONITORINFO mi = {sizeof(MONITORINFO)};
-    //
-    //       if (GetMonitorInfo(hMonitor, &mi)) {
-    //           // Get the window frame size
-    //           RECT frameRect = {0, 0, 0, 0};
-    //           AdjustWindowRectExForDpi(&frameRect, GetWindowLong(hWnd, GWL_STYLE),
-    //                                     FALSE, GetWindowLong(hWnd, GWL_EXSTYLE),
-    //                                     GetDpiForWindow(hWnd));
-    //
-    //           // frameRect now contains negative values for the invisible border
-    //           int borderWidth = -frameRect.left;
-    //           int borderHeight = -frameRect.top;
-    //
-    //           mmi->ptMaxPosition.x = mi.rcWork.left - borderWidth;
-    //           mmi->ptMaxPosition.y = mi.rcWork.top - borderHeight;
-    //           // mmi->ptMaxSize.x = mi.rcWork.right - mi.rcWork.left + (borderWidth * 2);
-    //           // mmi->ptMaxSize.y = mi.rcWork.bottom - mi.rcWork.top + (borderHeight * 2);
-    //       }
-    //   }
-    //   break;
     case WM_NCPAINT:
-      // For floating windows: Suppresses non-client area painting
-      // Returns 0 to prevent default frame drawing
-      if (self->opts.floating) {
-        return 0;
-      }
-      break;
-    case WM_NCHITTEST:
-      // For floating windows: Implements 8px resize borders on all edges
+      // Suppresses non-client area painting
+      // Returns FALSE (0) to prevent default frame drawing
+      return FALSE;
+    case WM_NCHITTEST: {
+      // Implements 8px resize borders on all edges
       // Returns appropriate HT* codes (HTLEFT, HTRIGHT, HTTOP, HTBOTTOM, corners) for window resizing
-      if (self->opts.floating) {
-        const int borderWidth = 8;
-        POINTS mousePos = MAKEPOINTS(lParam);
-        POINT clientMousePos = {mousePos.x, mousePos.y};
-        ScreenToClient(hWnd, &clientMousePos);
-        RECT windowRect;
-        GetClientRect(hWnd, &windowRect);
+      const int borderWidth = 8;
+      POINTS mousePos = MAKEPOINTS(lParam);
+      POINT clientMousePos = {mousePos.x, mousePos.y};
+      ScreenToClient(hWnd, &clientMousePos);
+      RECT windowRect;
+      GetClientRect(hWnd, &windowRect);
 
-        if (clientMousePos.y >= windowRect.bottom - borderWidth) {
-          if (clientMousePos.x <= borderWidth)
-            return HTBOTTOMLEFT;
-          else if (clientMousePos.x >= windowRect.right - borderWidth)
-            return HTBOTTOMRIGHT;
-          else
-            return HTBOTTOM;
-        } else if (clientMousePos.y <= borderWidth) {
-          if (clientMousePos.x <= borderWidth)
-            return HTTOPLEFT;
-          else if (clientMousePos.x >= windowRect.right - borderWidth)
-            return HTTOPRIGHT;
-          else
-            return HTTOP;
-        } else if (clientMousePos.x <= borderWidth) {
-          return HTLEFT;
-        } else if (clientMousePos.x >= windowRect.right - borderWidth) {
-          return HTRIGHT;
-        }
+      if (clientMousePos.y >= windowRect.bottom - borderWidth) {
+        if (clientMousePos.x <= borderWidth) return HTBOTTOMLEFT;
+        if (clientMousePos.x >= windowRect.right - borderWidth) return HTBOTTOMRIGHT;
+        return HTBOTTOM;
+      }
+      if (clientMousePos.y <= borderWidth) {
+        if (clientMousePos.x <= borderWidth) return HTTOPLEFT;
+        if (clientMousePos.x >= windowRect.right - borderWidth) return HTTOPRIGHT;
+        return HTTOP;
+      }
+      if (clientMousePos.x <= borderWidth) {
+        return HTLEFT;
+      }
+      if (clientMousePos.x >= windowRect.right - borderWidth) {
+        return HTRIGHT;
       }
       break;
+    }
     case WM_READY:
       // Custom message: Posted when WebView2 controller is created
       // Triggers onReady() to configure settings and virtual host mapping
