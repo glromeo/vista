@@ -162,6 +162,22 @@
         vista.maximize();
     });
 
+    let snapTimeout;
+
+    [plusBtn, circleBtn].forEach(btn => btn.addEventListener("mouseenter", e => {
+        e.stopPropagation();
+        snapTimeout ||= setTimeout(() => {
+            vista.snap();
+            snapTimeout = 0;
+        }, 500);
+    }));
+
+    [plusBtn, circleBtn].forEach(btn => btn.addEventListener("mouseleave", e => {
+        e.stopPropagation();
+        clearTimeout(snapTimeout);
+        snapTimeout = 0;
+    }));
+
     circleBtn.addEventListener("click", e => {
         e.stopPropagation();
         circleBtn.setAttribute("hidden", "");
@@ -179,6 +195,25 @@
     <h1>Vista WebView</h1>
     <p>Content served from embedded resources</p>
     <div id="status"></div>
+</div>
+<style>
+    .dnd-example {
+        width: 100vw;
+        height: 20%;
+        display: flex;
+    }
+    .drag-source {
+        border: 3px solid greenyellow;
+        color: greenyellow;
+    }
+    .drop-target {
+        border: 3px solid deepskyblue;
+        color: deepskyblue;
+    }
+</style>
+<div class="dnd-example">
+    <div class="drag-source">source</div>
+    <div class="drop-target">target</div>
 </div>
 <script src="app.js"></script>
 </body>

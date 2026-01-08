@@ -20,6 +20,9 @@ function interop(opts) {
         restore() {
             webview.postMessage({type: "restore"});
         },
+        snap() {
+            webview.postMessage({type: "snap"});
+        },
         close() {
             webview.postMessage({type: "close"});
         }

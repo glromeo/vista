@@ -50,6 +50,8 @@ class WebView {
   wil::com_ptr<ICoreWebView2Controller> ctrl;
   wil::com_ptr<ICoreWebView2> view;
 
+  int borderSize = 8;  // Cached border size for resize areas
+
   void onReady() const;
   void onResize() const;
   void onJsonWebMessage(const wchar_t* json) const;

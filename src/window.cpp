@@ -14,19 +14,18 @@ static constexpr LPCWSTR cnVistaWindow = L"VistaWindow";
 
 static HINSTANCE gInstance = GetModuleHandle(nullptr);
 
-const int GetBorderSize(HWND hWnd) {
-  if (IsZoomed(hWnd)) {
-    // When maximized, get the invisible border size
-    RECT frame = {0, 0, 0, 0};
-    AdjustWindowRectExForDpi(&frame,
-                             GetWindowLong(hWnd, GWL_STYLE),
-                             FALSE,
-                             GetWindowLong(hWnd, GWL_EXSTYLE),
-                             GetDpiForWindow(hWnd));
-    return -frame.left;
-  }
-  return 2;
+int GetBorderSize(HWND hWnd) {
+  const UINT dpi = GetDpiForWindow(hWnd);
+  return GetSystemMetricsForDpi(SM_CXFRAME, dpi) + GetSystemMetricsForDpi(SM_CXPADDEDBORDER, dpi);
 }
+
+/*
+ * NOTE: The current limitation of 1px wide resize area at the top is not an easy nut to crack
+ * chromium compromises the drawing area of the toolbar allowing for it to be inset but since
+ * we render using html it gets tricky because that top padding would have to be removed from
+ * the html and painted natively with the webview leaving the top gap on resize.
+ * I have to stop obsess over this, after all top resizing is still possible that the 1px available.
+ */
 
 HWND WebView::createWindow(int nWidth, int nHeight) {
   static std::once_flag isRegisterClassExW;
@@ -46,36 +45,27 @@ HWND WebView::createWindow(int nWidth, int nHeight) {
   });
 
   HWND hWnd = CreateWindowExW(
-    0,
+    WS_EX_OVERLAPPEDWINDOW,
     cnVistaWindow,
     L"Vista Window",
-    WS_OVERLAPPEDWINDOW,
+    WS_OVERLAPPED | WS_MAXIMIZEBOX | WS_THICKFRAME & ~WS_CAPTION,
     CW_USEDEFAULT, CW_USEDEFAULT, nWidth, nHeight,
     nullptr,
     nullptr,
     gInstance,
     this
-
   );
   if (!hWnd) {
     MessageBoxW(nullptr, L"Vista Window creation failed!", L"Error", MB_ICONERROR);
     return nullptr;
   }
-
-  LONG style = GetWindowLong(hWnd, GWL_STYLE);
-  style &= ~WS_SYSMENU;
-  // style &= ~WS_CAPTION;
-  style |= WS_THICKFRAME;
-  SetWindowLong(hWnd, GWL_STYLE, style);
-  SetWindowPos(hWnd, nullptr, 0, 0, nWidth, nHeight, SWP_FRAMECHANGED | SWP_NOMOVE);
-
-  MARGINS margins = {-1, -1, -1, -1};
+  // Extend into client area make sure margins is -1 so to get resize areas
+  MARGINS margins = {-1};
   DwmExtendFrameIntoClientArea(hWnd, &margins);
-
-  // Request rounded corners
-  int corner = DWMWCP_ROUND;
-  DwmSetWindowAttribute(hWnd, DWMWA_WINDOW_CORNER_PREFERENCE, &corner, sizeof(corner));
-
+  // Calculate initial border size
+  borderSize = GetBorderSize(hWnd);
+  // Force reposition of the window to trigger WM_NCCALCSIZE
+  SetWindowPos(hWnd, nullptr, 0, 0, nWidth, nHeight, SWP_FRAMECHANGED | SWP_NOMOVE);
   return hWnd;
 }
 
@@ -92,50 +82,17 @@ LRESULT CALLBACK WebView::WndProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lPa
       );
       return TRUE;
     case WM_NCCALCSIZE:
-      // Adjusts client area by reducing 2px on all sides
-      // Creates the borderless window appearance
+      // Adjusts client area to create resize borders in non-client area
       if (wParam == TRUE && lParam != NULL) {
-        const int borderSize = GetBorderSize(hWnd);
         NCCALCSIZE_PARAMS* pParams = reinterpret_cast<NCCALCSIZE_PARAMS*>(lParam);
-        pParams->rgrc[0].top += borderSize;
+        auto borderSize = self->borderSize;
+        pParams->rgrc[0].top += IsZoomed(hWnd) ? borderSize : 2;
         pParams->rgrc[0].right -= borderSize;
         pParams->rgrc[0].bottom -= borderSize;
         pParams->rgrc[0].left += borderSize;
         return FALSE;
       }
       break;
-    case WM_NCPAINT:
-      // Suppresses non-client area painting
-      // Returns FALSE (0) to prevent default frame drawing
-      return FALSE;
-    case WM_NCHITTEST: {
-      // Implements 8px resize borders on all edges
-      // Returns appropriate HT* codes (HTLEFT, HTRIGHT, HTTOP, HTBOTTOM, corners) for window resizing
-      const int borderWidth = 8;
-      POINTS mousePos = MAKEPOINTS(lParam);
-      POINT clientMousePos = {mousePos.x, mousePos.y};
-      ScreenToClient(hWnd, &clientMousePos);
-      RECT windowRect;
-      GetClientRect(hWnd, &windowRect);
-
-      if (clientMousePos.y >= windowRect.bottom - borderWidth) {
-        if (clientMousePos.x <= borderWidth) return HTBOTTOMLEFT;
-        if (clientMousePos.x >= windowRect.right - borderWidth) return HTBOTTOMRIGHT;
-        return HTBOTTOM;
-      }
-      if (clientMousePos.y <= borderWidth) {
-        if (clientMousePos.x <= borderWidth) return HTTOPLEFT;
-        if (clientMousePos.x >= windowRect.right - borderWidth) return HTTOPRIGHT;
-        return HTTOP;
-      }
-      if (clientMousePos.x <= borderWidth) {
-        return HTLEFT;
-      }
-      if (clientMousePos.x >= windowRect.right - borderWidth) {
-        return HTRIGHT;
-      }
-      break;
-    }
     case WM_READY:
       // Custom message: Posted when WebView2 controller is created
       // Triggers onReady() to configure settings and virtual host mapping
@@ -148,7 +105,15 @@ LRESULT CALLBACK WebView::WndProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lPa
         self->processTasks();
       }
       return TRUE;
-    case WM_DPICHANGED:
+    case WM_DPICHANGED: {
+      // Recalculate border size when DPI changes
+      self->borderSize = GetBorderSize(hWnd);
+      // Also resize WebView2
+      if (self->ctrl) {
+        self->onResize();
+      }
+      return TRUE;
+    }
     case WM_SIZE:
       // Triggers onResize() to update WebView2 bounds
       // Ensures WebView2 fills the client area
