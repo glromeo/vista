@@ -21,11 +21,16 @@
 #endif
 #endif
 
+#ifdef UNSAFE_BUFFERS_BUILD
+// TODO(task.ms/57661138): Remove C-library calls to fix the errors.
+#pragma allow_unsafe_libc_calls
+#endif  // UNSAFE_BUFFERS_BUILD
+
 #include <objbase.h>
 #include <wrl/implements.h>
 
 #include "WebView2.h"
-#define CORE_WEBVIEW_TARGET_PRODUCT_VERSION L"136.0.3240.44"
+#define CORE_WEBVIEW_TARGET_PRODUCT_VERSION L"143.0.3650.58"
 
 #define COREWEBVIEW2ENVIRONMENTOPTIONS_STRING_PROPERTY(p)     \
  public:                                                      \
@@ -209,7 +214,12 @@ class CoreWebView2CustomSchemeRegistrationBase
   COREWEBVIEW2ENVIRONMENTOPTIONS_BOOL_PROPERTY(TreatAsSecure, false)
   COREWEBVIEW2ENVIRONMENTOPTIONS_BOOL_PROPERTY(HasAuthorityComponent, false)
 
-  // TODO(task.ms/56073082): Use raw_ptr.
+  // WebView2EnvironmentOptions.h this is a publicly exposed header to clients
+  // and it used by them to integrate the webview2 enviorment as published at
+  // https://learn.microsoft.com/en-us/microsoft-edge/webview2/reference/win32/icorewebview2environmentoptions?view=webview2-1.0.3179.45
+  // This file is not included in msedge.dll/lib/exe and is limited to WebView2
+  // SDK which does not use partition alloc. So need to use raw_ptr_exclusion
+  // here.
 #if defined(__has_attribute)
   __attribute__((annotate("raw_ptr_exclusion")))
 #endif
@@ -234,12 +244,10 @@ class CoreWebView2EnvironmentOptionsBase
           ICoreWebView2EnvironmentOptions7,
           ICoreWebView2EnvironmentOptions8> {
  public:
-  static const COREWEBVIEW2_RELEASE_CHANNELS kInternalChannel =
-      static_cast<COREWEBVIEW2_RELEASE_CHANNELS>(1 << 4);
   static const COREWEBVIEW2_RELEASE_CHANNELS kAllChannels =
       COREWEBVIEW2_RELEASE_CHANNELS_STABLE |
       COREWEBVIEW2_RELEASE_CHANNELS_BETA | COREWEBVIEW2_RELEASE_CHANNELS_DEV |
-      COREWEBVIEW2_RELEASE_CHANNELS_CANARY | kInternalChannel;
+      COREWEBVIEW2_RELEASE_CHANNELS_CANARY;
 
   CoreWebView2EnvironmentOptionsBase() {
     // Initialize the target compatible browser version value to the version

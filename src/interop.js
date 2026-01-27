@@ -1,7 +1,11 @@
 function interop(opts) {
     const {webview} = window.chrome;
+    const {metrics} = webview.hostObjects;
     window.chrome.vista = {
         webRoot: opts.webRoot,
+        getProcessInfos() {
+            return new Promise(resolve => metrics.getProcessInfos(json => resolve(JSON.parse(json))));
+        },
         dragStart(e) {
             webview.postMessage({type: "dragstart", payload: {startX: e.screenX, startY: e.screenY}});
         },

@@ -8,16 +8,14 @@
 #include <wil/com.h>
 #include "WebView2.h"
 
-#include "sync.h"
-
 enum {
   WM_READY = WM_APP + 1,
   WM_TASK,
 };
 
 struct Options {
-  int width = 800;
-  int height = 600;
+  int width = 900;
+  int height = 750;
   std::wstring webRoot = L"web";  // Path to web content directory (relative to executable or absolute)
 };
 

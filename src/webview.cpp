@@ -22,7 +22,7 @@ void WebView::initProcessContext() {
 template <typename FN>
 struct FNTask : Task {
   FN fn;
-  FNTask(FN&& f) : fn(std::move(f)) {}
+  FNTask(FN &&f) : fn(std::move(f)) {}
   void run() override { fn(); }
 };
 
@@ -42,37 +42,37 @@ WebView::WebView(Options opts) : opts(opts), hWnd(nullptr), env(nullptr), ctrl(n
     atexit([] { CoUninitialize(); });
 
     CreateCoreWebView2EnvironmentWithOptions(
-      nullptr,
-      nullptr,
-      nullptr,
-      Callback<ICoreWebView2CreateCoreWebView2EnvironmentCompletedHandler>(
-        [this](HRESULT, ICoreWebView2Environment* environment) -> HRESULT {
-          int nWidth = this->opts.width;
-          int nHeight = this->opts.height;
-          hWnd = createWindow(nWidth, nHeight);
-          if (!hWnd) {
-            logger.error("CreateWindow failed");
-            return E_FAIL;
-          }
-          logger.info("Window created: {}x{}", nWidth, nHeight);
-          ShowWindow(hWnd, SW_SHOW);
-          (env = environment)->CreateCoreWebView2Controller(
-            hWnd,
-            Callback<ICoreWebView2CreateCoreWebView2ControllerCompletedHandler>(
-              [this](HRESULT result, ICoreWebView2Controller* controller) -> HRESULT {
-                if (controller) {
-                  (ctrl = controller)->get_CoreWebView2(&view);
-                  logger.info("WebView2 controller created successfully");
-                  PostMessageW(hWnd, WM_READY, 0, 0);
-                } else {
-                  logger.error("WebView2 controller creation failed: {:#x}", static_cast<unsigned>(result));
-                }
-                return S_OK;
-              }).Get()
-          );
-          return S_OK;
-        }).Get()
-    );
+        nullptr,
+        nullptr,
+        nullptr,
+        Callback<ICoreWebView2CreateCoreWebView2EnvironmentCompletedHandler>(
+            [this](HRESULT, ICoreWebView2Environment *environment) -> HRESULT {
+              int nWidth = this->opts.width;
+              int nHeight = this->opts.height;
+              hWnd = createWindow(nWidth, nHeight);
+              if (!hWnd) {
+                logger.error("CreateWindow failed");
+                return E_FAIL;
+              }
+              logger.info("Window created: {}x{}", nWidth, nHeight);
+              ShowWindow(hWnd, SW_SHOW);
+              (env = environment)->CreateCoreWebView2Controller(
+                  hWnd,
+                  Callback<ICoreWebView2CreateCoreWebView2ControllerCompletedHandler>(
+                      [this](HRESULT result, ICoreWebView2Controller *controller) -> HRESULT {
+                        if (controller) {
+                          (ctrl = controller)->get_CoreWebView2(&view);
+                          logger.info("WebView2 controller created successfully");
+                          PostMessageW(hWnd, WM_READY, 0, 0);
+                        } else {
+                          logger.error("WebView2 controller creation failed: {:#x}", static_cast<unsigned>(result));
+                        }
+                        return S_OK;
+                      }).Get()
+                  );
+              return S_OK;
+            }).Get()
+        );
 
     MSG msg{};
     while (GetMessageW(&msg, nullptr, 0, 0)) {
@@ -101,7 +101,7 @@ void WebView::postWndMsg(UINT msg, WPARAM wp, LPARAM lp) {
 }
 
 template <typename FN>
-void WebView::postTask(FN&& fn) {
+void WebView::postTask(FN &&fn) {
   auto task = std::make_unique<FNTask<FN>>(std::forward<FN>(fn));
   {
     std::lock_guard lock(taskMutex);

@@ -193,7 +193,22 @@
 </script>
 <div class="container">
     <h1>Vista WebView</h1>
-    <p>Content served from embedded resources</p>
+    <h4>Content served from embedded resources</h4>
+    <div id="processInfos"></div>
+    <script>
+        vista.getProcessInfos().then(({pids}) => {
+            document.getElementById("processInfos").innerHTML = `
+                <div style="display: flex">
+                    <div style="flex-grow: 1">browser pid: ${pids.browser}</div>
+                    <div style="flex-grow: 1">renderer pid: ${pids.renderer}</div>
+                </div>
+                <div style="display: flex">
+                    <div style="flex-grow: 1">gpu pid: ${pids.gpu}</div>
+                    <div style="flex-grow: 1">utility pids: ${JSON.stringify(pids.utility)}</div>
+                </div>
+            `;
+        });
+    </script>
     <div id="status"></div>
 </div>
 <style>

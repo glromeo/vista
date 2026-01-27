@@ -1,0 +1,7 @@
+BasedOnStyle: LLVM
+SpaceBeforeParens: ControlStatements
+ColumnLimit: 120
+AllowShortCaseLabelsOnASingleLine: true
+IndentCaseLabels: true
+AllowShortIfStatementsOnASingleLine: true
+AllowShortBlocksOnASingleLine: Empty
