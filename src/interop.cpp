@@ -5,8 +5,12 @@
 #include <shlwapi.h>
 #include <string>
 #include <wrl.h>
+#include <cmath>
 #include <dispex.h>
+#include <optional>
 #include <rapidjson/document.h>
+#include <rapidjson/stringbuffer.h>
+#include <rapidjson/writer.h>
 #include "interop_js.h"
 
 using namespace Microsoft::WRL;
@@ -205,7 +209,9 @@ static std::wstring toJson(const std::wstring &value) {
 
 static std::wstring toJson(const Options &opts) {
   std::wstring json = L"{\n";
-  json += L"  \"webRoot\": " + toJson(normalizePath(opts.webRoot)) + L"\n";
+  json += L"  \"webRoot\": " + toJson(normalizePath(opts.webRoot)) + L",\n";
+  // already JSON: what rapidjson wrote out of an "open" message, or null
+  json += L"  \"state\": " + opts.state + L"\n";
   json += L"}";
   return json;
 }
@@ -239,6 +245,13 @@ void WebView::setupWebInterop(wil::com_ptr<ICoreWebView2_3> ext) const {
       );
 }
 
+static std::wstring toWide(const char *utf8) {
+  const int length = MultiByteToWideChar(CP_UTF8, 0, utf8, -1, nullptr, 0);
+  std::wstring wide(length > 0 ? length - 1 : 0, 0);
+  if (length > 1) MultiByteToWideChar(CP_UTF8, 0, utf8, -1, wide.data(), length);
+  return wide;
+}
+
 void SimulateWinZKeyPress() {
   INPUT inputs[4] = {};
   // Press Win key
@@ -266,21 +279,22 @@ void WebView::onJsonWebMessage(const wchar_t *txt) const {
   rapidjson::Document doc;
   doc.Parse(json.c_str());
 
-  if (doc.HasMember("type")) {
+  // rapidjson asserts - aborting the process - on a getter of the wrong type, so check before every get
+  if (doc.IsObject() && doc.HasMember("type") && doc["type"].IsString()) {
     const std::string_view type = doc["type"].GetString();
+    static const rapidjson::Value none;
+    const auto &payload = doc.HasMember("payload") && doc["payload"].IsObject() ? doc["payload"] : none;
+    // a pointer event's coordinates are fractional at scaling above 100%
+    const auto number = [&payload](const char *name) -> std::optional<int> {
+      if (!payload.IsObject() || !payload.HasMember(name) || !payload[name].IsNumber()) return std::nullopt;
+      return static_cast<int>(std::lround(payload[name].GetDouble()));
+    };
     if (type == "dragstart") {
-      if (!dragInfo && doc.HasMember("payload")) {
-        const auto &payload = doc["payload"];
-        if (payload.HasMember("startX") && payload.HasMember("startY")) {
-          dragStart(payload["startX"].GetInt(), payload["startY"].GetInt());
-        }
-      }
+      auto x = number("startX"), y = number("startY");
+      if (!dragInfo && x && y) dragStart(*x, *y);
     } else if (type == "drag") {
-      if (dragInfo && doc.HasMember("payload")) {
-        const auto &payload = doc["payload"];
-        if (payload.HasMember("x") && payload.
-            HasMember("y")) { dragMove(payload["x"].GetInt(), payload["y"].GetInt()); }
-      }
+      auto x = number("x"), y = number("y");
+      if (dragInfo && x && y) dragMove(*x, *y);
     } else if (type == "dragend") {
       if (dragInfo) {
         dragInfo.reset();
@@ -295,6 +309,19 @@ void WebView::onJsonWebMessage(const wchar_t *txt) const {
       SimulateWinZKeyPress();
     } else if (type == "close") {
       PostMessageW(hWnd, WM_CLOSE, 0, 0);
+    } else if (type == "open") {
+      const int width = number("width").value_or(0), height = number("height").value_or(0);
+      std::wstring state = L"null", url;
+      if (payload.IsObject()) {
+        if (payload.HasMember("url") && payload["url"].IsString()) url = toWide(payload["url"].GetString());
+        if (payload.HasMember("state")) {
+          rapidjson::StringBuffer buffer;
+          rapidjson::Writer writer(buffer);
+          payload["state"].Accept(writer);
+          state = toWide(buffer.GetString());
+        }
+      }
+      open(width, height, std::move(state), std::move(url));
     }
   }
 }

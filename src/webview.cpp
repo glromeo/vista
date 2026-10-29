@@ -5,6 +5,7 @@
 #include <mutex>
 #include <shlwapi.h>
 #include <string>
+#include <vector>
 #include <wrl.h>
 
 using namespace Microsoft::WRL;
@@ -27,8 +28,17 @@ struct FNTask : Task {
   void run() override { fn(); }
 };
 
+// Every live WebView, so joinAll() can wait for windows opened from JS; those it also owns
+static std::mutex registryMutex;
+static std::vector<WebView *> registry;
+static std::vector<std::unique_ptr<WebView>> owned;
+
 WebView::WebView(Options opts) : opts(std::move(opts)), env(nullptr), ctrl(nullptr), view(nullptr) {
   initProcessContext();
+  {
+    std::lock_guard lock(registryMutex);
+    registry.push_back(this);
+  }
 
   this->opts.webRoot = std::filesystem::absolute(this->opts.webRoot).wstring();
 
@@ -89,6 +99,65 @@ WebView::WebView(Options opts) : opts(std::move(opts)), env(nullptr), ctrl(nullp
 
 WebView::~WebView() {
   close();
+  std::lock_guard lock(registryMutex);
+  std::erase(registry, this);
+}
+
+void WebView::joinAll() {
+  for (;;) {
+    WebView *next = nullptr;
+    {
+      std::lock_guard lock(registryMutex);
+      for (auto *view : registry) {
+        if (view->uiThread.joinable()) {
+          next = view;
+          break;
+        }
+      }
+    }
+    if (!next) break;
+    next->join();
+  }
+  std::vector<std::unique_ptr<WebView>> done;
+  {
+    std::lock_guard lock(registryMutex);
+    std::swap(done, owned);
+  }
+  // destroyed outside the lock: the destructor takes it to unregister
+  done.clear();
+}
+
+void WebView::open(int width, int height, std::wstring state, std::wstring url) const {
+  // CSS pixels to physical ones; by default the size of this window
+  const float scale = GetDpiForWindow(hWnd) / 96.0f;
+  RECT rect{};
+  GetWindowRect(hWnd, &rect);
+  const int w = width > 0 ? static_cast<int>(width * scale) : rect.right - rect.left;
+  const int h = height > 0 ? static_cast<int>(height * scale) : rect.bottom - rect.top;
+
+  // at the cursor - not the page's drag coordinates, which a drop outside the window may not report -
+  // with the cursor over the new window's title bar
+  POINT cursor{};
+  GetCursorPos(&cursor);
+
+  if (url.empty()) {
+    wil::unique_cotaskmem_string source;
+    view->get_Source(&source);
+    url = source.get();
+  }
+
+  auto window = std::make_unique<WebView>(Options{
+      .width = w,
+      .height = h,
+      .x = cursor.x - static_cast<int>(48 * scale),
+      .y = cursor.y - static_cast<int>(16 * scale),
+      .webRoot = opts.webRoot,
+      .state = std::move(state),
+  });
+  logger.info(L"Opening window: " + url);
+  window->navigateTo(url);
+  std::lock_guard lock(registryMutex);
+  owned.push_back(std::move(window));
 }
 
 void WebView::postWndMsg(UINT msg, WPARAM wp, LPARAM lp) {

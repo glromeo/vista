@@ -17,7 +17,10 @@ enum {
 struct Options {
   int width = 900;
   int height = 750;
+  int x = CW_USEDEFAULT;  // Window position in physical pixels; the system picks one by default
+  int y = CW_USEDEFAULT;
   std::wstring webRoot = L"web";  // Path to web content directory (relative to working directory or absolute)
+  std::wstring state = L"null";   // JSON handed to the page as chrome.vista.state
 };
 
 struct Task {
@@ -71,10 +74,16 @@ class WebView {
   void dragStart(int startX, int startY) const;
   void dragMove(int startX, int startY) const;
 
+  // Opens another window at the cursor, owned by the registry until joinAll()
+  void open(int width, int height, std::wstring state, std::wstring url) const;
+
 public:
   explicit WebView(Options opts = {});
   ~WebView();
   void navigateTo(const std::wstring& url);
   void join();
   void close();
+
+  // Blocks until every window - including those opened from JS meanwhile - has closed
+  static void joinAll();
 };

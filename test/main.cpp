@@ -12,31 +12,18 @@ int main()
 
     logger.info("Vista WebView2 application starting...");
 
-    // Point to source web/ directory for development
-    // For distribution, apps will set their own webRoot
+    // The wizkit vista-dock example's release build (`npm run build` in wizkit/examples/vista-dock);
+    // its tabs tear off into windows of their own, opened from JS. For distribution, apps will set
+    // their own webRoot
     auto view = new WebView({
-        .webRoot = L"D:/Workspace/vista/web"
+        .webRoot = L"D:/Workspace/wizkit/examples/vista-dock/build"
     });
 
     logger.info("Navigating to: https://web.local/index.html");
     view->navigateTo(L"https://web.local/index.html");
 
-    auto view2 = new WebView({
-        .webRoot = L"D:/Workspace/vista/web"
-    });
-
-    logger.info("Navigating to: https://web.local/index.html");
-    view2->navigateTo(L"https://web.local/index.html");
-
-
-    // Create floating window with same content
-    // auto view2 = new WebView({
-    //   .floating = true,
-    //   .webRoot = L"D:/Workspace/vista/web"
-    // });
-    // view2->navigateTo(L"https://web.local/");
-
-    view->join();
+    // the main window, and every window opened from it
+    WebView::joinAll();
     logger.info("Application shutting down");
     return 0;
 }

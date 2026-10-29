@@ -65,11 +65,15 @@ There is no `floating` option anymore; the old main/floating split was removed.
 
 - `interop.js` is injected via `AddScriptToExecuteOnDocumentCreated` as an IIFE receiving `Options` as JSON, and defines `window.chrome.vista`:
   - `webRoot`
+  - `state` — the JSON `open()` handed this window (`Options::state`, injected raw), `null` for one the native app opened
   - `dragStart(e)` / `drag(e)` / `dragEnd(e)` — window move using screen coords (scaled by DPI natively)
   - `minimize()` / `maximize()` / `restore()` / `close()`
   - `snap()` — simulates Win+Z to open Snap Layouts
+  - `open({url?, state?, width?, height?})` — another window at the **cursor** (`GetCursorPos`, not the page's coords), same `webRoot`; sizes in CSS px scaled by DPI, default this window's size; url defaults to this page's. Owned by the registry (see Lifecycle)
   - `getProcessInfos()` → `Promise<{pids:{browser,renderer,gpu,utility[]}}>`
 - Commands travel as JSON web messages (`{type, payload}`) parsed with rapidjson in `onJsonWebMessage`; string messages are just logged
+- ⚠️ rapidjson **asserts (aborting the process) on a getter of the wrong type** — check `IsXxx()` before every `GetXxx()`. Numbers go through the `number(name)` helper: pointer-event coordinates are fractional at display scaling above 100%, so `GetInt()` on them crashed the app
+- All windows share the default user-data folder → one browser process and one origin (`https://web.local`), so `BroadcastChannel`, `localStorage` and HTML5 drag-and-drop (custom MIME types included) work between windows. wizkit's `DockLayout`/`@wizkit/vista` rely on this to move tabs between windows
 - `getProcessInfos` is a COM `IDispatch` host object (`MetricsHostObject`, exposed as `chrome.webview.hostObjects.metrics`) using `ICoreWebView2Environment14::GetProcessExtendedInfos`; the renderer PID is the one hosting this view's main frame (`ICoreWebView2_20::get_FrameId`)
 - To add a command: add a method in `interop.js` that posts `{type: ...}`, then handle that `type` in `onJsonWebMessage`
 
@@ -81,7 +85,8 @@ There is no `floating` option anymore; the old main/floating split was removed.
 4. `join()` blocks until the UI thread exits
 5. `close()` posts `WM_CLOSE` (unless already `closed`) and joins; no-op if the thread was already joined
 6. `WM_DESTROY` sets `closed`, quits the loop, closes the controller and releases COM pointers
-7. Destructor calls `close()`
+7. Destructor calls `close()` and unregisters
+8. Every `WebView` registers itself in a static registry (`webview.cpp`); windows opened from JS are also **owned** by it. `WebView::joinAll()` joins until no registered window is running (windows opened meanwhile included), then destroys the owned ones — the process lives until the last window closes, not the first
 
 ### Key Files
 
@@ -91,9 +96,10 @@ There is no `floating` option anymore; the old main/floating split was removed.
 - **src/resources.cpp**: virtual host mapping and resource handler
 - **src/logger.h**: global `logger` with levels (`TRACE`..`ERROR`), `std::format`-style messages, narrow and wide strings
 - **src/sync.h/cpp**: condition variable wrapper (unused, not compiled)
-- **test/main.cpp**: opens two windows on `https://web.local/index.html` (hard-coded `webRoot` `D:/Workspace/vista/web`)
+- **test/main.cpp**: opens one window on `https://web.local/index.html` with the hard-coded `webRoot` `D:/Workspace/wizkit/examples/vista-dock/build` (wizkit's dock demo — build it with `npm run build` there first), then `WebView::joinAll()`
+- To drive the pages from scripts: run with `WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS=--remote-debugging-port=9333`; `http://localhost:9333/json/list` lists one page target per window (CDP `Runtime.evaluate` over its websocket)
 - **test/example.cpp**: reference showing direct WebView2 API usage (not compiled)
-- **web/**: demo frontend; `index.html` draws the HTML title bar using `window.chrome.vista`
+- **web/**: the original plain-HTML demo frontend (`index.html` draws a title bar using `window.chrome.vista`); no longer what `test/main.cpp` shows
 
 ## Dependencies (`sdk/`)
 
@@ -110,12 +116,15 @@ There is no `floating` option anymore; the old main/floating split was removed.
 struct Options {
   int width = 900;
   int height = 750;
+  int x = CW_USEDEFAULT;           // physical px
+  int y = CW_USEDEFAULT;
   std::wstring webRoot = L"web";  // relative to working directory, or absolute
+  std::wstring state = L"null";   // raw JSON → chrome.vista.state
 };
 
 auto view = new WebView({.webRoot = L"D:/myapp/html"});
 view->navigateTo(L"https://web.local/index.html");
-view->join();
+WebView::joinAll();  // or view->join() when no window is opened from JS
 ```
 
 ### Posting Tasks to UI Thread

@@ -1,4 +1,5 @@
 #include "webview.h"
+#include "logger.h"
 #include <filesystem>
 #include <functional>
 #include <mutex>
@@ -49,7 +50,7 @@ HWND WebView::createWindow(int nWidth, int nHeight) {
     cnVistaWindow,
     L"Vista Window",
     WS_OVERLAPPED | WS_MAXIMIZEBOX | WS_THICKFRAME & ~WS_CAPTION,
-    CW_USEDEFAULT, CW_USEDEFAULT, nWidth, nHeight,
+    opts.x, opts.y, nWidth, nHeight,
     nullptr,
     nullptr,
     gInstance,
@@ -124,6 +125,7 @@ LRESULT CALLBACK WebView::WndProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lPa
     case WM_DESTROY:
       // Posts quit message to exit message loop
       // Calls onClose() to clean up WebView2 resources
+      logger.debug("Window destroyed");
       self->closed = true;
       PostQuitMessage(0);
       self->onClose();

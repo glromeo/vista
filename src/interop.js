@@ -3,6 +3,8 @@ function interop(opts) {
     const {metrics} = webview.hostObjects;
     window.chrome.vista = {
         webRoot: opts.webRoot,
+        // what open() handed this window, null for one the native app opened
+        state: opts.state,
         getProcessInfos() {
             return new Promise(resolve => metrics.getProcessInfos(json => resolve(JSON.parse(json))));
         },
@@ -29,6 +31,10 @@ function interop(opts) {
         },
         close() {
             webview.postMessage({type: "close"});
+        },
+        // another window at the cursor: {url?, state?, width?, height?}, sizes in CSS pixels
+        open(options = {}) {
+            webview.postMessage({type: "open", payload: options});
         }
     };
 }
