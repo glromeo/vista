@@ -1,0 +1,3 @@
+[submodule "sdk/rapidjson"]
+	path = sdk/rapidjson
+	url = https://github.com/Tencent/rapidjson.git
