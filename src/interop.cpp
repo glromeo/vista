@@ -238,6 +238,25 @@ void WebView::setupWebInterop(wil::com_ptr<ICoreWebView2_3> ext) const {
             return S_OK;
           }).Get(),
       &token);
+  // the page has run its scripts - placed its window, if it does: there is something to show. A
+  // page in a hidden window never gets to its load event, so NavigationCompleted is only for one
+  // that failed to load
+  if (auto view2 = view.try_query<ICoreWebView2_2>()) {
+    view2->add_DOMContentLoaded(
+        Callback<ICoreWebView2DOMContentLoadedEventHandler>(
+            [this](ICoreWebView2 *, ICoreWebView2DOMContentLoadedEventArgs *) -> HRESULT {
+              show();
+              return S_OK;
+            }).Get(),
+        &token);
+  }
+  view->add_NavigationCompleted(
+      Callback<ICoreWebView2NavigationCompletedEventHandler>(
+          [this](ICoreWebView2 *, ICoreWebView2NavigationCompletedEventArgs *) -> HRESULT {
+            show();
+            return S_OK;
+          }).Get(),
+      &token);
   view->add_WebMessageReceived(
       Callback<ICoreWebView2WebMessageReceivedEventHandler>(
           [this](ICoreWebView2 *webview, ICoreWebView2WebMessageReceivedEventArgs *args) -> HRESULT {

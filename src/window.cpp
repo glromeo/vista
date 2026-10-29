@@ -140,6 +140,11 @@ LRESULT CALLBACK WebView::WndProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lPa
       }
       break;
     case WM_TIMER:
+      if (wParam == SHOW_TIMER) {
+        logger.info("Page did not load in time, showing its window");
+        self->show();
+        return 0;
+      }
       if (wParam == CLOSE_TIMER) {
         logger.info("Page did not close its window in time, closing it");
         KillTimer(hWnd, CLOSE_TIMER);

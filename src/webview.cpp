@@ -78,10 +78,8 @@ WebView::WebView(Options opts) : opts(std::move(opts)), env(nullptr), ctrl(nullp
                 return S_OK;
               }
               logger.info("Window created: {}x{}", nWidth, nHeight);
-              // SetWindowPlacement shows the window as well
-              if (!this->opts.placement || !applyPlacement(*this->opts.placement)) {
-                ShowWindow(hwnd, SW_SHOW);
-              }
+              // hidden until its page has loaded or placed it - see show()
+              SetTimer(hwnd, SHOW_TIMER, SHOW_TIMEOUT_MS, nullptr);
               (env = environment)->CreateCoreWebView2Controller(
                   hwnd,
                   Callback<ICoreWebView2CreateCoreWebView2ControllerCompletedHandler>(
@@ -258,7 +256,25 @@ bool WebView::applyPlacement(const Placement &placement) const {
   wp.flags = 0;
   wp.rcNormalPosition = rect;
   wp.showCmd = placement.maximized ? SW_SHOWMAXIMIZED : SW_SHOWNORMAL;
-  return SetWindowPlacement(hWnd, &wp);
+  // SetWindowPlacement shows the window as well
+  if (!SetWindowPlacement(hWnd, &wp)) return false;
+  shown = true;
+  // a view created in a hidden window stays hidden - throttled, its page never loaded - until
+  // told, and a window shown maximized gets no WM_SHOWWINDOW to tell it by
+  if (ctrl) ctrl->put_IsVisible(TRUE);
+  return true;
+}
+
+void WebView::show() const {
+  KillTimer(hWnd, SHOW_TIMER);
+  if (shown) return;
+  if (!opts.placement || !applyPlacement(*opts.placement)) {
+    ShowWindow(hWnd, SW_SHOW);
+    if (ctrl) ctrl->put_IsVisible(TRUE);
+  }
+  shown = true;
+  // the page may have asked where the window is before it was placed
+  postPlacement();
 }
 
 ////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////

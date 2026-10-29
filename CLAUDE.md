@@ -83,7 +83,9 @@ There is no `floating` option anymore; the old main/floating split was removed.
 ### Lifecycle
 
 1. Constructor resolves `webRoot`, spawns UI thread → COM init → `CreateCoreWebView2EnvironmentWithOptions`
-2. Environment ready → window created and shown → controller created → `WM_READY`
+2. Environment ready → window created **hidden** → controller created → `WM_READY`
+   - `show()` shows it the first time — at `Options::placement`, if any — on the page's `DOMContentLoaded` (its scripts have run, so a page that restores its placement has done so: no jump, no blank flash), on `NavigationCompleted` (a failed load), or after `SHOW_TIMEOUT_MS` (2 s) at the latest; a page's `setPlacement` before then shows it too. It then reports the placement again, since the page may have asked while the window was still unplaced
+   - ⚠️ a WebView created in a hidden window stays hidden (`visibilityState` hidden, throttled, never reaching `load` — so `NavigationCompleted` can't be the trigger) until `ctrl->put_IsVisible(TRUE)`; `show()`/`applyPlacement()` call it explicitly because a window shown maximized gets no `WM_SHOWWINDOW`
 3. `onReady()`: settings, virtual host mapping, interop injection, host object, resize, flush tasks
 4. `join()` blocks until the UI thread exits
 5. `close()` force-closes (sets `forceClose`, posts `WM_CLOSE` unless already `closed`) and joins; no-op if the thread was already joined

@@ -18,6 +18,9 @@ enum {
 // How long a page asked before its window closes may take to close it, before it is closed anyway
 constexpr UINT CLOSE_TIMEOUT_MS = 3000;
 constexpr UINT_PTR CLOSE_TIMER = 1;
+// How long a new window stays hidden, waiting for its page, before it is shown anyway
+constexpr UINT SHOW_TIMEOUT_MS = 2000;
+constexpr UINT_PTR SHOW_TIMER = 2;
 
 // A window's normal (restored) rect in physical pixels, and whether it is maximized - what
 // Get/SetWindowPlacement keep, so a maximized window restores to the size it had
@@ -66,6 +69,7 @@ class WebView {
   mutable std::atomic<bool> forceClose{false};  // Close without asking the page: its own close(), quit, the destructor
   mutable bool asksBeforeClose = false;  // UI thread: the page registered chrome.vista.onClose
   mutable bool maximized = false;        // UI thread: as last reported to the page
+  mutable bool shown = false;            // UI thread: the window has been shown once
   static LRESULT CALLBACK WndProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lParam);
 
   wil::com_ptr<ICoreWebView2Environment> env;
@@ -100,6 +104,9 @@ class WebView {
   void postPlacement() const;
   // False, and nothing done, for a placement on no monitor
   bool applyPlacement(const Placement& placement) const;
+  // Shows the window the first time - at Options::placement if any - once its page has loaded
+  // or placed it, so it neither flashes blank nor jumps to a saved placement; no-op afterwards
+  void show() const;
 
 public:
   explicit WebView(Options opts = {});
