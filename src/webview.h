@@ -1,4 +1,5 @@
 #pragma once
+#include <atomic>
 #include <dwmapi.h>
 #include <future>
 #include <queue>
@@ -16,7 +17,7 @@ enum {
 struct Options {
   int width = 900;
   int height = 750;
-  std::wstring webRoot = L"web";  // Path to web content directory (relative to executable or absolute)
+  std::wstring webRoot = L"web";  // Path to web content directory (relative to working directory or absolute)
 };
 
 struct Task {
@@ -41,7 +42,8 @@ class WebView {
 
   void initProcessContext();
   HWND createWindow(int nWidth, int nHeight);
-  HWND hWnd;
+  std::atomic<HWND> hWnd{nullptr};  // Written on UI thread, read from any thread
+  std::atomic<bool> closed{false};  // Set once the window is destroyed (or never created)
   static LRESULT CALLBACK WndProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lParam);
 
   wil::com_ptr<ICoreWebView2Environment> env;

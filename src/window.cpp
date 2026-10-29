@@ -124,6 +124,7 @@ LRESULT CALLBACK WebView::WndProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lPa
     case WM_DESTROY:
       // Posts quit message to exit message loop
       // Calls onClose() to clean up WebView2 resources
+      self->closed = true;
       PostQuitMessage(0);
       self->onClose();
       return TRUE;

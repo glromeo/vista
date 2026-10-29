@@ -17,7 +17,8 @@ void WebView::initProcessContext() {
   }
 }
 
-#define SIGNAL_TASKS() if (view) PostMessageW(hWnd, WM_TASK, 0, 0)
+// WM_TASK is ignored until the view is ready; onReady() signals again to flush anything queued before that
+#define SIGNAL_TASKS() if (HWND h = hWnd) PostMessageW(h, WM_TASK, 0, 0)
 
 template <typename FN>
 struct FNTask : Task {
@@ -26,16 +27,17 @@ struct FNTask : Task {
   void run() override { fn(); }
 };
 
-WebView::WebView(Options opts) : opts(opts), hWnd(nullptr), env(nullptr), ctrl(nullptr), view(nullptr) {
+WebView::WebView(Options opts) : opts(std::move(opts)), env(nullptr), ctrl(nullptr), view(nullptr) {
   initProcessContext();
 
-  opts.webRoot = std::filesystem::absolute(opts.webRoot).wstring();
+  this->opts.webRoot = std::filesystem::absolute(this->opts.webRoot).wstring();
 
   uiThread = std::thread([this]() {
     uiThreadId = GetCurrentThreadId();
 
     if (FAILED(CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED))) {
       logger.error("CoInitializeEx failed");
+      closed = true;
       return;
     }
     logger.debug("UI thread started, COM initialized");
@@ -49,15 +51,18 @@ WebView::WebView(Options opts) : opts(opts), hWnd(nullptr), env(nullptr), ctrl(n
             [this](HRESULT, ICoreWebView2Environment *environment) -> HRESULT {
               int nWidth = this->opts.width;
               int nHeight = this->opts.height;
-              hWnd = createWindow(nWidth, nHeight);
-              if (!hWnd) {
+              HWND hwnd = createWindow(nWidth, nHeight);
+              if (!hwnd) {
                 logger.error("CreateWindow failed");
+                closed = true;
+                PostQuitMessage(0);
                 return E_FAIL;
               }
+              hWnd = hwnd;
               logger.info("Window created: {}x{}", nWidth, nHeight);
-              ShowWindow(hWnd, SW_SHOW);
+              ShowWindow(hwnd, SW_SHOW);
               (env = environment)->CreateCoreWebView2Controller(
-                  hWnd,
+                  hwnd,
                   Callback<ICoreWebView2CreateCoreWebView2ControllerCompletedHandler>(
                       [this](HRESULT result, ICoreWebView2Controller *controller) -> HRESULT {
                         if (controller) {
@@ -87,17 +92,14 @@ WebView::~WebView() {
 }
 
 void WebView::postWndMsg(UINT msg, WPARAM wp, LPARAM lp) {
-  if (!hWnd) {
-    int i = 0;
-    do {
-      if (i++ < 1000) {
-        std::this_thread::sleep_for(std::chrono::milliseconds(5));
-      } else {
-        throw std::runtime_error("WebView not properly initialized");
-      }
-    } while (!hWnd);
+  HWND h = hWnd;
+  for (int i = 0; !h; h = hWnd) {
+    if (closed || i++ >= 1000) {
+      throw std::runtime_error("WebView not properly initialized");
+    }
+    std::this_thread::sleep_for(std::chrono::milliseconds(5));
   }
-  PostMessageW(hWnd, msg, wp, lp);
+  PostMessageW(h, msg, wp, lp);
 }
 
 template <typename FN>
@@ -136,7 +138,8 @@ void WebView::join() {
 }
 
 void WebView::close() {
-  postWndMsg(WM_CLOSE, 0, 0);
+  if (!uiThread.joinable()) return;
+  if (!closed) postWndMsg(WM_CLOSE, 0, 0);
   join();
 }
 
