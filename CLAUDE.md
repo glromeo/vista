@@ -4,169 +4,137 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 ## Project Overview
 
-Vista is a lightweight, thread-safe WebView2 wrapper for Windows applications. It embeds Microsoft Edge WebView2 into native Windows applications using C++20, COM, and the Windows API.
+Vista is a lightweight, thread-safe WebView2 wrapper for Windows applications. It embeds Microsoft Edge WebView2 into a frameless native window whose chrome (title bar, drag, min/max/close, snap) is drawn in HTML and driven through a small JS↔native bridge. C++20, COM, Win32.
 
 ## Build System
 
-- **CMake 4.0+** required
-- **C++20** standard
-- **Platform**: Windows x64 only
-- **Generator**: Visual Studio (MSVC toolchain)
+- **CMake 4.0+**, **C++20**, **Windows x64**, MSVC toolchain
+- `cmake-build-debug/` is a CLion build dir using **NMake** — it only builds from a VS developer shell (or CLion). From a plain shell use the Visual Studio generator instead.
 
 ### Build Commands
 
 ```bash
-# Configure and build (Debug)
-cmake -B cmake-build-debug -DCMAKE_BUILD_TYPE=Debug
-cmake --build cmake-build-debug --config Debug
-
-# Configure and build (Release)
-cmake -B cmake-build-release -DCMAKE_BUILD_TYPE=Release
-cmake --build cmake-build-release --config Release
+# Visual Studio generator (works from any shell)
+cmake -B build -G "Visual Studio 18 2026" -A x64
+cmake --build build --config Debug
 
 # Run test executable
-./cmake-build-debug/bin/Debug/test_main.exe
+./build/bin/Debug/test_main.exe
 ```
 
 ### Build Output
 
-- **Static library**: `cmake-build-*/lib/vista.lib`
-- **Test executable**: `cmake-build-*/bin/*/test_main.exe`
+- **Static library**: `<build>/lib/[<config>/]vista.lib`
+- **Test executable**: `<build>/bin/<config>/test_main.exe`
+- **Generated header**: `<build>/generated/interop_js.h` — `src/interop.js` embedded as `Vista::INTEROP_SCRIPT` by `generate/interop_js.cmake`
 
 ## Architecture
 
 ### Threading Model
 
 Each `WebView` instance runs on **its own dedicated UI thread**:
-- The UI thread is created in the constructor via `std::thread`
-- COM is initialized as `COINIT_APARTMENTTHREADED` (required for WebView2)
-- All WebView2 operations **must** execute on this thread
-- Main thread communicates with UI thread via task queue
+- Created in the constructor via `std::thread`; COM initialized as `COINIT_APARTMENTTHREADED`
+- All WebView2 operations (`env`, `ctrl`, `view`) **must** run on this thread
+- Other threads communicate only via the task queue and `PostMessageW`
+- `hWnd` is `std::atomic<HWND>` (set on the UI thread once the window exists, read from any thread); `closed` is an `std::atomic<bool>` set on `WM_DESTROY` or if init fails
+- Process DPI awareness is set once to Per-Monitor V2
 
 ### Task Queue System
 
-- Cross-thread operations use a thread-safe task queue (`std::queue<std::unique_ptr<Task>>`)
-- Tasks are posted using `postTask(lambda)` from any thread
-- Tasks are executed on the UI thread via `WM_TASK` message
-- `processTasks()` dequeues and runs all pending tasks atomically
-- `FNTask<FN>` template struct wraps lambdas as `Task` objects for type erasure
+- `postTask(lambda)` pushes an `FNTask<FN>` onto `taskQueue` (mutex-protected) and posts `WM_TASK` if the window exists
+- `WM_TASK` is ignored until `view` is ready; `onReady()` re-signals to flush tasks queued before that
+- `processTasks()` swaps the queue out under the lock, then runs tasks
 
-### Window Types
+### Window
 
-1. **Main Window**: Standard `WS_OVERLAPPEDWINDOW` with title bar and controls
-2. **Floating Window**: Borderless, draggable via client-area hit-testing, uses DWM frame extension
+A single frameless window style (`src/window.cpp`):
+- `WS_OVERLAPPED | WS_MAXIMIZEBOX | WS_THICKFRAME`, no caption; `DwmExtendFrameIntoClientArea` with `-1` margins
+- `WM_NCCALCSIZE` insets the client area by the DPI-aware border size to keep native resize borders (only ~2px at the top — known, accepted limitation, see note in `window.cpp`)
+- Dragging, min/max/restore, snap and close are requested from JS (see Interop)
 
-Controlled via `Options.floating` flag passed to constructor.
+There is no `floating` option anymore; the old main/floating split was removed.
 
-### Local File Serving
+### Local File Serving (`src/resources.cpp`)
 
-Vista includes a resource handler for serving local files securely:
-- **Virtual Host Mapping**: Uses `web.local` hostname for transparent local file access
-- **Protocol Handler**: Registered via `ICoreWebView2_22::AddWebResourceRequestedFilter`
-- **Security**: Prevents path traversal attacks via canonical path validation
-- **MIME Detection**: Automatically sets Content-Type headers based on file extension
-- **Web Root**: Configurable via `Options.webRoot` (defaults to `web/` directory)
+- Virtual host mapping `https://web.local/` → `opts.webRoot` via `ICoreWebView2_3::SetVirtualHostNameToFolderMapping`
+- A resource handler with path-traversal protection and MIME detection also exists (`setupResourceHandler`, `vista://` prefix) but is not currently wired up in `onReady()`
+- `webRoot` is made absolute in the constructor, relative to the **current working directory**
+- `navigateTo()` appends `index.html` to URLs ending in `/`
 
-Example URL: `https://web.local/index.html` → serves `{webRoot}/index.html`
+### Interop (`src/interop.cpp`, `src/interop.js`)
+
+- `interop.js` is injected via `AddScriptToExecuteOnDocumentCreated` as an IIFE receiving `Options` as JSON, and defines `window.chrome.vista`:
+  - `webRoot`
+  - `dragStart(e)` / `drag(e)` / `dragEnd(e)` — window move using screen coords (scaled by DPI natively)
+  - `minimize()` / `maximize()` / `restore()` / `close()`
+  - `snap()` — simulates Win+Z to open Snap Layouts
+  - `getProcessInfos()` → `Promise<{pids:{browser,renderer,gpu,utility[]}}>`
+- Commands travel as JSON web messages (`{type, payload}`) parsed with rapidjson in `onJsonWebMessage`; string messages are just logged
+- `getProcessInfos` is a COM `IDispatch` host object (`MetricsHostObject`, exposed as `chrome.webview.hostObjects.metrics`) using `ICoreWebView2Environment14::GetProcessExtendedInfos`; the renderer PID is the one hosting this view's main frame (`ICoreWebView2_20::get_FrameId`)
+- To add a command: add a method in `interop.js` that posts `{type: ...}`, then handle that `type` in `onJsonWebMessage`
 
 ### Lifecycle
 
-1. Constructor spawns UI thread → initializes COM → creates WebView2 environment
-2. `WM_READY` posted when WebView2 controller is ready
-3. Virtual host mapping configured in `onReady()` using `ICoreWebView2_3::SetVirtualHostNameToFolderMapping`
-4. Resource handler registered for custom protocol support
-5. `navigateTo()` queues navigation task
-6. `join()` blocks until UI thread exits
-7. `close()` posts `WM_CLOSE` and joins thread
-8. Destructor calls `close()` and releases COM pointers
+1. Constructor resolves `webRoot`, spawns UI thread → COM init → `CreateCoreWebView2EnvironmentWithOptions`
+2. Environment ready → window created and shown → controller created → `WM_READY`
+3. `onReady()`: settings, virtual host mapping, interop injection, host object, resize, flush tasks
+4. `join()` blocks until the UI thread exits
+5. `close()` posts `WM_CLOSE` (unless already `closed`) and joins; no-op if the thread was already joined
+6. `WM_DESTROY` sets `closed`, quits the loop, closes the controller and releases COM pointers
+7. Destructor calls `close()`
 
 ### Key Files
 
-- **src/webview.h/cpp**: Main WebView class (328 lines), window procedures, task queue
-- **src/handlers/resources.cpp**: Resource handler for local file serving (147 lines)
-- **src/sync.h/cpp**: Condition variable wrapper (currently unused in main code)
-- **test/main.cpp**: Minimal test (19 lines) creating normal and floating windows
-- **test/example.cpp**: Comprehensive reference implementation (237 lines) showing direct WebView2 API usage
-- **web/***: Default web content (HTML/CSS/JS) served by the application
+- **src/webview.h/cpp**: `WebView` class, `Options`, constructor/UI thread, task queue, `onReady`
+- **src/window.cpp**: window class registration, `WndProc`, non-client sizing, drag
+- **src/interop.cpp / interop.js**: JS bridge, web message handling, `MetricsHostObject`
+- **src/resources.cpp**: virtual host mapping and resource handler
+- **src/logger.h**: global `logger` with levels (`TRACE`..`ERROR`), `std::format`-style messages, narrow and wide strings
+- **src/sync.h/cpp**: condition variable wrapper (unused, not compiled)
+- **test/main.cpp**: opens two windows on `https://web.local/index.html` (hard-coded `webRoot` `D:/Workspace/vista/web`)
+- **test/example.cpp**: reference showing direct WebView2 API usage (not compiled)
+- **web/**: demo frontend; `index.html` draws the HTML title bar using `window.chrome.vista`
 
-## Dependencies
+## Dependencies (`sdk/`)
 
-### WebView2 SDK
-- Located in `sdk/webview2/`
-- Static lib: `sdk/webview2/build/native/x64/WebView2LoaderStatic.lib`
-- Headers: `sdk/webview2/build/native/include/WebView2.h`
-
-### WIL (Windows Implementation Library)
-- Located in `sdk/wil/`
-- Used for `wil::com_ptr<T>` smart COM pointers
-- Headers: `sdk/wil/include/wil/*.h`
-
-### System Libraries
-- `ole32.lib` (COM)
-- `user32.lib` (Windows API)
-- `comctl32.lib` (Common Controls)
-- `dwmapi.lib` (Desktop Window Manager - for floating window transparency)
-- `shlwapi.lib` (Shell Lightweight API - for path operations in resource handler)
+- **WebView2 SDK** 1.0.3650.58 — `sdk/webview2/build/native/{include,x64}`, linked statically via `WebView2LoaderStatic.lib`
+- **WIL** — `sdk/wil/include`, for `wil::com_ptr<T>` / `wil::unique_cotaskmem_string`
+- **rapidjson** — `sdk/rapidjson/include`, git submodule pinned at `24b5e7a` (`https://github.com/Tencent/rapidjson`). After a fresh clone run `git submodule update --init`
+- **System libs**: `ole32`, `user32`, `comctl32`, `dwmapi`, `shlwapi`
 
 ## Code Patterns
 
-### Configuration with Options Struct
+### Options
 
 ```cpp
 struct Options {
-  bool floating = false;              // Create borderless floating window
-  std::wstring webRoot = L"web";      // Web content directory (relative or absolute)
+  int width = 900;
+  int height = 750;
+  std::wstring webRoot = L"web";  // relative to working directory, or absolute
 };
 
-// Usage
-Options opts;
-opts.floating = true;
-opts.webRoot = L"D:/myapp/html";
-WebView view(opts);
+auto view = new WebView({.webRoot = L"D:/myapp/html"});
+view->navigateTo(L"https://web.local/index.html");
+view->join();
 ```
 
 ### Posting Tasks to UI Thread
 
 ```cpp
-postTask([this, capture] {
-  // This lambda runs on the UI thread
-  // Safe to call WebView2 methods here
-  view->Navigate(url.c_str());
+postTask([this, url] {
+  view->Navigate(url.c_str());  // runs on the UI thread
 });
 ```
 
-### Window Message Flow
-
-1. External call (e.g., `navigateTo()`)
-2. Creates task and adds to queue
-3. Posts `WM_TASK` to UI thread window
-4. Window procedure receives `WM_TASK`
-5. Calls `processTasks()` which executes queued tasks
-
 ### COM Pointer Management
 
-- Use `wil::com_ptr<T>` for all COM interfaces
-- Call `.reset()` to release references
-- Never manually call `AddRef()`/`Release()`
-
-### Local File Access Patterns
-
-```cpp
-// Serve local files via virtual host mapping
-view.navigateTo(L"https://web.local/index.html");  // Serves {webRoot}/index.html
-view.navigateTo(L"https://web.local/assets/app.js"); // Serves {webRoot}/assets/app.js
-
-// Security: Prevents access outside webRoot
-// ❌ https://web.local/../../../etc/passwd → 404 (blocked by path traversal check)
-```
+- Use `wil::com_ptr<T>` for COM interfaces; `.reset()` to release; `try_query<T>()` for newer interface versions
+- Avoid manual `AddRef()`/`Release()` (exception: the JS callback `IDispatch` in `MetricsHostObject`, kept alive across the async call)
+- WRL `Callback<...>` / `Make<...>` for handlers and host objects
 
 ## Important Notes
 
-- **Single-threaded WebView2**: All `view`, `ctrl`, `env` operations happen on UI thread
-- **No git repo**: This directory is not initialized as a git repository
-- **Unicode**: Project uses Unicode (`-DUNICODE -D_UNICODE`)
-- **Position-independent code**: Enabled for static library compatibility with CGO
-- **Floating windows**: Use DWM APIs to extend frame into client area for borderless look
-- **WebView2 Interfaces**: Uses `ICoreWebView2_3` for virtual host mapping and `ICoreWebView2_22` for resource filtering
-- **Supported MIME Types**: HTML, CSS, JavaScript, JSON, PNG, JPG, GIF, SVG, WOFF/WOFF2, ICO, MP4, WebM, OGG, PDF
-- **Security**: Path traversal attacks prevented via `PathCanonicalize()` and path prefix validation
+- **Unicode** build (`-DUNICODE -D_UNICODE`), plus `WIN32_LEAN_AND_MEAN`, `NOMINMAX`
+- **Position-independent code** enabled for static-lib + CGO use
+- **Formatting**: `.clang-format` in repo root
+- **WebView2 interfaces used**: `ICoreWebView2_3` (virtual host), `ICoreWebView2_20` (frame id), `ICoreWebView2_22` (resource filters), `ICoreWebView2Environment14` (process infos)
