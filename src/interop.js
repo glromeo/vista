@@ -1,10 +1,25 @@
 function interop(opts) {
     const {webview} = window.chrome;
     const {metrics} = webview.hostObjects;
-    window.chrome.vista = {
+    const placementListeners = new Set();
+    let closeHandler = null;
+
+    // what the window sends the page: where it is, and that it is asked to close
+    webview.addEventListener("message", ({data}) => {
+        if (data?.type === "placement") {
+            vista.placement = data.payload;
+            placementListeners.forEach(listener => listener(data.payload));
+        } else if (data?.type === "closing") {
+            closeHandler?.();
+        }
+    });
+
+    const vista = window.chrome.vista = {
         webRoot: opts.webRoot,
         // what open() handed this window, null for one the native app opened
         state: opts.state,
+        // {x, y, width, height, maximized}: the normal rect in physical pixels; null until the window reports it
+        placement: null,
         getProcessInfos() {
             return new Promise(resolve => metrics.getProcessInfos(json => resolve(JSON.parse(json))));
         },
@@ -29,12 +44,37 @@ function interop(opts) {
         snap() {
             webview.postMessage({type: "snap"});
         },
+        // closes the window, without asking onClose's handler - what the handler itself calls
         close() {
             webview.postMessage({type: "close"});
         },
-        // another window at the cursor: {url?, state?, width?, height?}, sizes in CSS pixels
+        // closes the window as its system close button would: onClose's handler is asked first
+        requestClose() {
+            webview.postMessage({type: "requestClose"});
+        },
+        // closes every window
+        quit() {
+            webview.postMessage({type: "quit"});
+        },
+        // another window at the cursor: {url?, state?, width?, height?, placement?}, sizes in CSS pixels
         open(options = {}) {
             webview.postMessage({type: "open", payload: options});
+        },
+        // called whenever the window is moved, resized, maximized or restored; returns an unsubscribe
+        onPlacement(listener) {
+            placementListeners.add(listener);
+            return () => placementListeners.delete(listener);
+        },
+        setPlacement(placement) {
+            webview.postMessage({type: "setPlacement", payload: placement});
+        },
+        // from now on, closing the window - its X, Alt+F4, the taskbar - calls `handler` instead, which
+        // closes it with close() or quit(); a handler that takes over 3 s is overruled
+        onClose(handler) {
+            closeHandler = handler;
+            webview.postMessage({type: "handlesClose"});
         }
     };
+
+    webview.postMessage({type: "placement"});
 }

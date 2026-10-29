@@ -67,12 +67,15 @@ There is no `floating` option anymore; the old main/floating split was removed.
   - `webRoot`
   - `state` — the JSON `open()` handed this window (`Options::state`, injected raw), `null` for one the native app opened
   - `dragStart(e)` / `drag(e)` / `dragEnd(e)` — window move using screen coords (scaled by DPI natively)
-  - `minimize()` / `maximize()` / `restore()` / `close()`
+  - `minimize()` / `maximize()` / `restore()`
   - `snap()` — simulates Win+Z to open Snap Layouts
-  - `open({url?, state?, width?, height?})` — another window at the **cursor** (`GetCursorPos`, not the page's coords), same `webRoot`; sizes in CSS px scaled by DPI, default this window's size; url defaults to this page's. Owned by the registry (see Lifecycle)
+  - `close()` — closes **without** asking the page (what an `onClose` handler calls); `requestClose()` — closes as the system X / Alt+F4 would, asking first (what a close *button* calls); `quit()` — closes every window, unasked (`WebView::quitAll()`, also catching windows still being created)
+  - `onClose(handler)` — from then on `WM_CLOSE` posts `{type:"closing"}` to the page instead of destroying, and arms a 3 s `CLOSE_TIMER` that destroys anyway (hung page). Reset on navigation (`NavigationStarting`), so a reloaded page must register again. Pages that never call it close as before
+  - `placement` / `onPlacement(cb)` / `setPlacement(p)` — `Placement {x, y, width, height, maximized}` is the **normal** rect from `GetWindowPlacement` (physical px, workspace coords). Reported on `WM_EXITSIZEMOVE`, on `WM_SIZE` when maximized changes, after `setPlacement`, and once on load (interop.js asks). Applied with `SetWindowPlacement` only if `MonitorFromRect` finds a monitor
+  - `open({url?, state?, width?, height?, placement?})` — another window at the **cursor** (`GetCursorPos`, not the page's coords), or at `placement` (`Options::placement`); same `webRoot`; sizes in CSS px scaled by DPI, default this window's size; url defaults to this page's. Owned by the registry (see Lifecycle)
   - `getProcessInfos()` → `Promise<{pids:{browser,renderer,gpu,utility[]}}>`
-- Commands travel as JSON web messages (`{type, payload}`) parsed with rapidjson in `onJsonWebMessage`; string messages are just logged
-- ⚠️ rapidjson **asserts (aborting the process) on a getter of the wrong type** — check `IsXxx()` before every `GetXxx()`. Numbers go through the `number(name)` helper: pointer-event coordinates are fractional at display scaling above 100%, so `GetInt()` on them crashed the app
+- Commands travel as JSON web messages (`{type, payload}`) parsed with rapidjson in `onJsonWebMessage`; string messages are just logged. Native → page messages (`placement`, `closing`) go through `PostWebMessageAsJson` and arrive as `chrome.webview` `message` events, dispatched in interop.js
+- ⚠️ rapidjson **asserts (aborting the process) on a getter of the wrong type** — check `IsXxx()` before every `GetXxx()`. Numbers go through `numberOf()` / `placementOf()`: pointer-event coordinates are fractional at display scaling above 100%, so `GetInt()` on them crashed the app
 - All windows share the default user-data folder → one browser process and one origin (`https://web.local`), so `BroadcastChannel`, `localStorage` and HTML5 drag-and-drop (custom MIME types included) work between windows. wizkit's `DockLayout`/`@wizkit/vista` rely on this to move tabs between windows
 - `getProcessInfos` is a COM `IDispatch` host object (`MetricsHostObject`, exposed as `chrome.webview.hostObjects.metrics`) using `ICoreWebView2Environment14::GetProcessExtendedInfos`; the renderer PID is the one hosting this view's main frame (`ICoreWebView2_20::get_FrameId`)
 - To add a command: add a method in `interop.js` that posts `{type: ...}`, then handle that `type` in `onJsonWebMessage`
@@ -83,7 +86,7 @@ There is no `floating` option anymore; the old main/floating split was removed.
 2. Environment ready → window created and shown → controller created → `WM_READY`
 3. `onReady()`: settings, virtual host mapping, interop injection, host object, resize, flush tasks
 4. `join()` blocks until the UI thread exits
-5. `close()` posts `WM_CLOSE` (unless already `closed`) and joins; no-op if the thread was already joined
+5. `close()` force-closes (sets `forceClose`, posts `WM_CLOSE` unless already `closed`) and joins; no-op if the thread was already joined
 6. `WM_DESTROY` sets `closed`, quits the loop, closes the controller and releases COM pointers
 7. Destructor calls `close()` and unregisters
 8. Every `WebView` registers itself in a static registry (`webview.cpp`); windows opened from JS are also **owned** by it. `WebView::joinAll()` joins until no registered window is running (windows opened meanwhile included), then destroys the owned ones — the process lives until the last window closes, not the first
@@ -96,7 +99,7 @@ There is no `floating` option anymore; the old main/floating split was removed.
 - **src/resources.cpp**: virtual host mapping and resource handler
 - **src/logger.h**: global `logger` with levels (`TRACE`..`ERROR`), `std::format`-style messages, narrow and wide strings
 - **src/sync.h/cpp**: condition variable wrapper (unused, not compiled)
-- **test/main.cpp**: opens one window on `https://web.local/index.html` with the hard-coded `webRoot` `D:/Workspace/wizkit/examples/vista-dock/build` (wizkit's dock demo — build it with `npm run build` there first), then `WebView::joinAll()`
+- **test/main.cpp**: opens one window on `https://web.local/index.html` with the hard-coded `webRoot` `D:/Workspace/wizkit/examples/vista-dock/build` (wizkit's dock demo — build it with `npm run build` there first), then `WebView::joinAll()`. The demo restores its saved workspace (localStorage keys `wk-workspace:vista-dock:*` in the `test_main.exe.WebView2` profile next to the exe) and, on a first run, opens a second window itself
 - To drive the pages from scripts: run with `WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS=--remote-debugging-port=9333`; `http://localhost:9333/json/list` lists one page target per window (CDP `Runtime.evaluate` over its websocket)
 - **test/example.cpp**: reference showing direct WebView2 API usage (not compiled)
 - **web/**: the original plain-HTML demo frontend (`index.html` draws a title bar using `window.chrome.vista`); no longer what `test/main.cpp` shows

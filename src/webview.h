@@ -2,6 +2,7 @@
 #include <atomic>
 #include <dwmapi.h>
 #include <future>
+#include <optional>
 #include <queue>
 #include <string>
 #include <thread>
@@ -14,6 +15,20 @@ enum {
   WM_TASK,
 };
 
+// How long a page asked before its window closes may take to close it, before it is closed anyway
+constexpr UINT CLOSE_TIMEOUT_MS = 3000;
+constexpr UINT_PTR CLOSE_TIMER = 1;
+
+// A window's normal (restored) rect in physical pixels, and whether it is maximized - what
+// Get/SetWindowPlacement keep, so a maximized window restores to the size it had
+struct Placement {
+  int x;
+  int y;
+  int width;
+  int height;
+  bool maximized;
+};
+
 struct Options {
   int width = 900;
   int height = 750;
@@ -21,6 +36,7 @@ struct Options {
   int y = CW_USEDEFAULT;
   std::wstring webRoot = L"web";  // Path to web content directory (relative to working directory or absolute)
   std::wstring state = L"null";   // JSON handed to the page as chrome.vista.state
+  std::optional<Placement> placement;  // Overrides x, y, width and height - unless it is on no monitor
 };
 
 struct Task {
@@ -47,6 +63,9 @@ class WebView {
   HWND createWindow(int nWidth, int nHeight);
   std::atomic<HWND> hWnd{nullptr};  // Written on UI thread, read from any thread
   std::atomic<bool> closed{false};  // Set once the window is destroyed (or never created)
+  mutable std::atomic<bool> forceClose{false};  // Close without asking the page: its own close(), quit, the destructor
+  mutable bool asksBeforeClose = false;  // UI thread: the page registered chrome.vista.onClose
+  mutable bool maximized = false;        // UI thread: as last reported to the page
   static LRESULT CALLBACK WndProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lParam);
 
   wil::com_ptr<ICoreWebView2Environment> env;
@@ -74,8 +93,13 @@ class WebView {
   void dragStart(int startX, int startY) const;
   void dragMove(int startX, int startY) const;
 
-  // Opens another window at the cursor, owned by the registry until joinAll()
-  void open(int width, int height, std::wstring state, std::wstring url) const;
+  // Opens another window at the cursor - or at `placement` - owned by the registry until joinAll()
+  void open(int width, int height, std::wstring state, std::wstring url, std::optional<Placement> placement) const;
+
+  // Sends the window's placement to the page as {type: "placement", payload}
+  void postPlacement() const;
+  // False, and nothing done, for a placement on no monitor
+  bool applyPlacement(const Placement& placement) const;
 
 public:
   explicit WebView(Options opts = {});
@@ -86,4 +110,6 @@ public:
 
   // Blocks until every window - including those opened from JS meanwhile - has closed
   static void joinAll();
+  // Closes every window without asking their pages, and any still being created as it appears
+  static void quitAll();
 };

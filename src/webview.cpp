@@ -1,6 +1,7 @@
 #include "webview.h"
 #include "logger.h"
 #include <filesystem>
+#include <format>
 #include <functional>
 #include <mutex>
 #include <shlwapi.h>
@@ -32,6 +33,8 @@ struct FNTask : Task {
 static std::mutex registryMutex;
 static std::vector<WebView *> registry;
 static std::vector<std::unique_ptr<WebView>> owned;
+// Set by quitAll(), so a window still being created closes as soon as it exists
+static std::atomic<bool> quitting{false};
 
 WebView::WebView(Options opts) : opts(std::move(opts)), env(nullptr), ctrl(nullptr), view(nullptr) {
   initProcessContext();
@@ -69,8 +72,16 @@ WebView::WebView(Options opts) : opts(std::move(opts)), env(nullptr), ctrl(nullp
                 return E_FAIL;
               }
               hWnd = hwnd;
+              if (quitting) {
+                // quitAll() ran while this window was on its way
+                DestroyWindow(hwnd);
+                return S_OK;
+              }
               logger.info("Window created: {}x{}", nWidth, nHeight);
-              ShowWindow(hwnd, SW_SHOW);
+              // SetWindowPlacement shows the window as well
+              if (!this->opts.placement || !applyPlacement(*this->opts.placement)) {
+                ShowWindow(hwnd, SW_SHOW);
+              }
               (env = environment)->CreateCoreWebView2Controller(
                   hwnd,
                   Callback<ICoreWebView2CreateCoreWebView2ControllerCompletedHandler>(
@@ -127,7 +138,16 @@ void WebView::joinAll() {
   done.clear();
 }
 
-void WebView::open(int width, int height, std::wstring state, std::wstring url) const {
+void WebView::quitAll() {
+  quitting = true;
+  std::lock_guard lock(registryMutex);
+  for (auto *view : registry) {
+    view->forceClose = true;
+    if (HWND h = view->hWnd; h && !view->closed) PostMessageW(h, WM_CLOSE, 0, 0);
+  }
+}
+
+void WebView::open(int width, int height, std::wstring state, std::wstring url, std::optional<Placement> placement) const {
   // CSS pixels to physical ones; by default the size of this window
   const float scale = GetDpiForWindow(hWnd) / 96.0f;
   RECT rect{};
@@ -153,6 +173,7 @@ void WebView::open(int width, int height, std::wstring state, std::wstring url) 
       .y = cursor.y - static_cast<int>(16 * scale),
       .webRoot = opts.webRoot,
       .state = std::move(state),
+      .placement = placement,
   });
   logger.info(L"Opening window: " + url);
   window->navigateTo(url);
@@ -208,8 +229,36 @@ void WebView::join() {
 
 void WebView::close() {
   if (!uiThread.joinable()) return;
+  forceClose = true;
   if (!closed) postWndMsg(WM_CLOSE, 0, 0);
   join();
+}
+
+void WebView::postPlacement() const {
+  if (!view) return;
+  WINDOWPLACEMENT wp{sizeof(WINDOWPLACEMENT)};
+  if (!GetWindowPlacement(hWnd, &wp)) return;
+  const RECT &r = wp.rcNormalPosition;
+  maximized = IsZoomed(hWnd);
+  const std::wstring json = std::format(
+      L"{{\"type\":\"placement\",\"payload\":{{\"x\":{},\"y\":{},\"width\":{},\"height\":{},\"maximized\":{}}}}}",
+      r.left, r.top, r.right - r.left, r.bottom - r.top, maximized ? L"true" : L"false");
+  view->PostWebMessageAsJson(json.c_str());
+}
+
+bool WebView::applyPlacement(const Placement &placement) const {
+  RECT rect{placement.x, placement.y, placement.x + placement.width, placement.y + placement.height};
+  // a placement saved on a screen that is gone would put the window where nobody can see it
+  if (placement.width <= 0 || placement.height <= 0 || !MonitorFromRect(&rect, MONITOR_DEFAULTTONULL)) {
+    logger.info("Placement is on no monitor, ignored");
+    return false;
+  }
+  WINDOWPLACEMENT wp{sizeof(WINDOWPLACEMENT)};
+  GetWindowPlacement(hWnd, &wp);
+  wp.flags = 0;
+  wp.rcNormalPosition = rect;
+  wp.showCmd = placement.maximized ? SW_SHOWMAXIMIZED : SW_SHOWNORMAL;
+  return SetWindowPlacement(hWnd, &wp);
 }
 
 ////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////

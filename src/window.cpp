@@ -120,8 +120,33 @@ LRESULT CALLBACK WebView::WndProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lPa
       // Ensures WebView2 fills the client area
       if (self->ctrl) {
         self->onResize();
+        // maximizing and restoring end no size-move loop, so the page hears of them here
+        if ((wParam == SIZE_MAXIMIZED || wParam == SIZE_RESTORED) && (wParam == SIZE_MAXIMIZED) != self->maximized) {
+          self->postPlacement();
+        }
       }
       return TRUE;
+    case WM_EXITSIZEMOVE:
+      // A move or resize by the user ended: the page saves where the window is
+      self->postPlacement();
+      return 0;
+    case WM_CLOSE:
+      // A page that handles closing is asked first, and closes the window itself with
+      // chrome.vista.close(); one that does not answer in time is closed anyway
+      if (!self->forceClose && self->asksBeforeClose && self->view) {
+        self->view->PostWebMessageAsJson(L"{\"type\":\"closing\"}");
+        SetTimer(hWnd, CLOSE_TIMER, CLOSE_TIMEOUT_MS, nullptr);
+        return 0;
+      }
+      break;
+    case WM_TIMER:
+      if (wParam == CLOSE_TIMER) {
+        logger.info("Page did not close its window in time, closing it");
+        KillTimer(hWnd, CLOSE_TIMER);
+        DestroyWindow(hWnd);
+        return 0;
+      }
+      break;
     case WM_DESTROY:
       // Posts quit message to exit message loop
       // Calls onClose() to clean up WebView2 resources

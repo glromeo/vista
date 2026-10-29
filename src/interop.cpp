@@ -230,6 +230,14 @@ void WebView::setupWebInterop(wil::com_ptr<ICoreWebView2_3> ext) const {
   view->AddHostObjectToScript(L"metrics", &var);
 
   EventRegistrationToken token;
+  // a page navigated to - or reloaded - has to ask again to handle closing
+  view->add_NavigationStarting(
+      Callback<ICoreWebView2NavigationStartingEventHandler>(
+          [this](ICoreWebView2 *, ICoreWebView2NavigationStartingEventArgs *) -> HRESULT {
+            asksBeforeClose = false;
+            return S_OK;
+          }).Get(),
+      &token);
   view->add_WebMessageReceived(
       Callback<ICoreWebView2WebMessageReceivedEventHandler>(
           [this](ICoreWebView2 *webview, ICoreWebView2WebMessageReceivedEventArgs *args) -> HRESULT {
@@ -243,6 +251,22 @@ void WebView::setupWebInterop(wil::com_ptr<ICoreWebView2_3> ext) const {
           ).Get(),
       &token
       );
+}
+
+// A member as a whole number, if it is a number at all: a pointer event's coordinates are
+// fractional at scaling above 100%
+static std::optional<int> numberOf(const rapidjson::Value &object, const char *name) {
+  if (!object.IsObject() || !object.HasMember(name) || !object[name].IsNumber()) return std::nullopt;
+  return static_cast<int>(std::lround(object[name].GetDouble()));
+}
+
+// {x, y, width, height, maximized} as the page sends it back, or nothing if any of it is missing
+static std::optional<Placement> placementOf(const rapidjson::Value &object) {
+  auto x = numberOf(object, "x"), y = numberOf(object, "y");
+  auto width = numberOf(object, "width"), height = numberOf(object, "height");
+  if (!x || !y || !width || !height) return std::nullopt;
+  const bool maximized = object.HasMember("maximized") && object["maximized"].IsBool() && object["maximized"].GetBool();
+  return Placement{*x, *y, *width, *height, maximized};
 }
 
 static std::wstring toWide(const char *utf8) {
@@ -284,11 +308,7 @@ void WebView::onJsonWebMessage(const wchar_t *txt) const {
     const std::string_view type = doc["type"].GetString();
     static const rapidjson::Value none;
     const auto &payload = doc.HasMember("payload") && doc["payload"].IsObject() ? doc["payload"] : none;
-    // a pointer event's coordinates are fractional at scaling above 100%
-    const auto number = [&payload](const char *name) -> std::optional<int> {
-      if (!payload.IsObject() || !payload.HasMember(name) || !payload[name].IsNumber()) return std::nullopt;
-      return static_cast<int>(std::lround(payload[name].GetDouble()));
-    };
+    const auto number = [&payload](const char *name) { return numberOf(payload, name); };
     if (type == "dragstart") {
       auto x = number("startX"), y = number("startY");
       if (!dragInfo && x && y) dragStart(*x, *y);
@@ -308,11 +328,27 @@ void WebView::onJsonWebMessage(const wchar_t *txt) const {
     } else if (type == "snap") {
       SimulateWinZKeyPress();
     } else if (type == "close") {
+      // the page's own close: not asked again
+      forceClose = true;
       PostMessageW(hWnd, WM_CLOSE, 0, 0);
+    } else if (type == "requestClose") {
+      // as the window's own close button would: the page's onClose handler is asked
+      PostMessageW(hWnd, WM_CLOSE, 0, 0);
+    } else if (type == "handlesClose") {
+      asksBeforeClose = true;
+    } else if (type == "quit") {
+      quitAll();
+    } else if (type == "placement") {
+      postPlacement();
+    } else if (type == "setPlacement") {
+      // reported back: SetWindowPlacement ends no size-move loop, and the page may hold a stale one
+      if (auto placement = placementOf(payload); placement && applyPlacement(*placement)) postPlacement();
     } else if (type == "open") {
       const int width = number("width").value_or(0), height = number("height").value_or(0);
       std::wstring state = L"null", url;
+      std::optional<Placement> placement;
       if (payload.IsObject()) {
+        if (payload.HasMember("placement")) placement = placementOf(payload["placement"]);
         if (payload.HasMember("url") && payload["url"].IsString()) url = toWide(payload["url"].GetString());
         if (payload.HasMember("state")) {
           rapidjson::StringBuffer buffer;
@@ -321,7 +357,7 @@ void WebView::onJsonWebMessage(const wchar_t *txt) const {
           state = toWide(buffer.GetString());
         }
       }
-      open(width, height, std::move(state), std::move(url));
+      open(width, height, std::move(state), std::move(url), placement);
     }
   }
 }
