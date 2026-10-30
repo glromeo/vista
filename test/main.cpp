@@ -12,13 +12,13 @@ int main()
 
     logger.info("Vista WebView2 application starting...");
 
-    // The wizkit vista-dock example's release build (`npm run build` in wizkit/examples/vista-dock).
+    // The wizkit vista-dock example's release build (`npm run build` in wizkit/packages/desktop/vista).
     // The page restores the workspace it saved, opening its other windows from JS; on a first run it
     // opens a second window of its own. For distribution, apps will set their own webRoot
     auto view = new WebView({
         .x = 100,
         .y = 100,
-        .webRoot = L"D:/Workspace/wizkit/examples/vista-dock/build"
+        .webRoot = L"D:/Workspace/wizkit/packages/desktop/vista/build"
     });
 
     logger.info("Navigating to: https://web.local/index.html");
