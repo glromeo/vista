@@ -119,4 +119,8 @@ public:
   static void joinAll();
   // Closes every window without asking their pages, and any still being created as it appears
   static void quitAll();
+  // Chromium switches for the browser process, e.g. L"--enable-features=UnsafeUnboundedElementOnTheOpenWeb".
+  // Process-wide - every window shares one browser process, whose environments must agree on them -
+  // so set it before the first window; WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS adds to it
+  static void setBrowserArguments(std::wstring args);
 };

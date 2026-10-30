@@ -82,3 +82,14 @@ set_target_properties(test_main PROPERTIES
         RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/bin"
 )
 
+# --- Stories executable: @wizkit/components' story viewer, served by its dev server ---
+
+add_executable(stories "${CMAKE_CURRENT_SOURCE_DIR}/test/stories.cpp")
+
+target_link_libraries(stories PRIVATE vista)
+
+target_include_directories(stories PRIVATE "${SRC_DIR}")
+
+set_target_properties(stories PROPERTIES
+        RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/bin"
+)

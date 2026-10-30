@@ -18,8 +18,9 @@ Vista is a lightweight, thread-safe WebView2 wrapper for Windows applications. I
 cmake -B build -G "Visual Studio 18 2026" -A x64
 cmake --build build --config Debug
 
-# Run test executable
+# Run the test executables
 ./build/bin/Debug/test_main.exe
+./build/bin/Debug/stories.exe   # needs `npm start` in wizkit/packages/components
 ```
 
 ### Build Output
@@ -80,6 +81,14 @@ There is no `floating` option anymore; the old main/floating split was removed.
 - `getProcessInfos` is a COM `IDispatch` host object (`MetricsHostObject`, exposed as `chrome.webview.hostObjects.metrics`) using `ICoreWebView2Environment14::GetProcessExtendedInfos`; the renderer PID is the one hosting this view's main frame (`ICoreWebView2_20::get_FrameId`)
 - To add a command: add a method in `interop.js` that posts `{type: ...}`, then handle that `type` in `onJsonWebMessage`
 
+### Unbounded elements (heavyweight surfaces)
+
+Popups (menus, dropdowns) are drawn with Chromium's experimental `el.showUnboundedElement()`: an `[unbounded]` element shown in a popup window of its own, past the window's bounds. Full findings in `docs/unbounded-elements.md`. In short:
+- ⚠️ **Each show leaks ~6–11 MB in the GPU process, never freed** (runtime 156); after ~100 shows the GPU process (~1 GB) stops rastering. Moving/resizing a shown surface is free, so wizkit shows **one** surface per document and collapses it instead of hiding it, cancelling the browser's light dismiss (`beforetoggle` closed is cancelable; that swallows Escape's keydown, which the layer redelivers on its keyup) and moving it only while collapsed (moving it expanded can leave its content drawn offset)
+- Needs `WebView::setBrowserArguments(L"--enable-features=UnsafeUnboundedElementOnTheOpenWeb")`, which both `main`s in `test/` set. No `--enable-blink-features` variant exposes the API
+- `show` needs a user gesture and measures the element's box at that moment. The popup never takes activation (focus stays with the page), but mouse input on it reaches the DOM element
+- `setBrowserArguments` is process-wide (one browser process: environments must agree on arguments); `WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS` is merged with it
+
 ### Lifecycle
 
 1. Constructor resolves `webRoot`, spawns UI thread → COM init → `CreateCoreWebView2EnvironmentWithOptions`
@@ -101,7 +110,8 @@ There is no `floating` option anymore; the old main/floating split was removed.
 - **src/resources.cpp**: virtual host mapping and resource handler
 - **src/logger.h**: global `logger` with levels (`TRACE`..`ERROR`), `std::format`-style messages, narrow and wide strings
 - **src/sync.h/cpp**: condition variable wrapper (unused, not compiled)
-- **test/main.cpp**: opens one window on `https://web.local/index.html` with the hard-coded `webRoot` `D:/Workspace/wizkit/examples/vista-dock/build` (wizkit's dock demo — build it with `npm run build` there first), then `WebView::joinAll()`. The demo restores its saved workspace (localStorage keys `wk-workspace:vista-dock:*` in the `test_main.exe.WebView2` profile next to the exe) and, on a first run, opens a second window itself
+- **test/main.cpp**: `test_main [webRoot [page]]` — by default opens one window on `https://web.local/index.html` with the hard-coded `webRoot` `D:/Workspace/wizkit/packages/desktop/vista/build` (wizkit's dock demo — build it with `npm run build` there first), then `WebView::joinAll()`. The demo restores its saved workspace (localStorage keys `wk-workspace:vista-dock:*` in the `test_main.exe.WebView2` profile next to the exe) and, on a first run, opens a second window itself
+- **test/stories.cpp** (`stories [url]`): opens `http://localhost:3000/stories.html`, `@wizkit/components`' story viewer, served by `npm start` in `wizkit/packages/components` (start it first). Its stories render in a same-origin `<iframe>`. The viewer draws no title bar, so the window can't be dragged; Alt+F4 closes it. It's where wizkit's `Dropdown` (unbounded menu) is tried out
 - To drive the pages from scripts: run with `WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS=--remote-debugging-port=9333`; `http://localhost:9333/json/list` lists one page target per window (CDP `Runtime.evaluate` over its websocket)
 - **test/example.cpp**: reference showing direct WebView2 API usage (not compiled)
 - **web/**: the original plain-HTML demo frontend (`index.html` draws a title bar using `window.chrome.vista`); no longer what `test/main.cpp` shows

@@ -1,5 +1,6 @@
 #include "webview.h"
 #include "logger.h"
+#include <WebView2EnvironmentOptions.h>
 #include <filesystem>
 #include <format>
 #include <functional>
@@ -35,6 +36,12 @@ static std::vector<WebView *> registry;
 static std::vector<std::unique_ptr<WebView>> owned;
 // Set by quitAll(), so a window still being created closes as soon as it exists
 static std::atomic<bool> quitting{false};
+// See setBrowserArguments(); read by every window's UI thread, so set before the first one
+static std::wstring browserArguments;
+
+void WebView::setBrowserArguments(std::wstring args) {
+  browserArguments = std::move(args);
+}
 
 WebView::WebView(Options opts) : opts(std::move(opts)), env(nullptr), ctrl(nullptr), view(nullptr) {
   initProcessContext();
@@ -56,12 +63,24 @@ WebView::WebView(Options opts) : opts(std::move(opts)), env(nullptr), ctrl(nullp
     logger.debug("UI thread started, COM initialized");
     atexit([] { CoUninitialize(); });
 
+    auto options = Make<CoreWebView2EnvironmentOptions>();
+    if (!browserArguments.empty()) {
+      options->put_AdditionalBrowserArguments(browserArguments.c_str());
+    }
+
     CreateCoreWebView2EnvironmentWithOptions(
         nullptr,
         nullptr,
-        nullptr,
+        options.Get(),
         Callback<ICoreWebView2CreateCoreWebView2EnvironmentCompletedHandler>(
-            [this](HRESULT, ICoreWebView2Environment *environment) -> HRESULT {
+            [this](HRESULT result, ICoreWebView2Environment *environment) -> HRESULT {
+              if (!environment) {
+                // e.g. browser arguments differing from those of the browser process already running
+                logger.error("WebView2 environment creation failed: {:#x}", static_cast<unsigned>(result));
+                closed = true;
+                PostQuitMessage(0);
+                return S_OK;
+              }
               int nWidth = this->opts.width;
               int nHeight = this->opts.height;
               HWND hwnd = createWindow(nWidth, nHeight);
