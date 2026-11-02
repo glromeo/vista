@@ -337,6 +337,8 @@ void WebView::onJsonWebMessage(const wchar_t *txt) const {
     } else if (type == "dragend") {
       if (dragInfo) {
         dragInfo.reset();
+        // reported here: moving the window with SetWindowPos ends no size-move loop
+        postPlacement();
       }
     } else if (type == "minimize") {
       ShowWindow(hWnd, SW_MINIMIZE);
