@@ -45,7 +45,12 @@ with a leading `@N`: `vistactl @2 snapshot`.
 | `snapshot` | the accessibility tree, a `[uid]` per node, same-origin iframes nested in place |
 | `click <el> [--double] [--right]`, `hover <el>`, `scroll <el> <dy> [dx]`, `drag <el> <el>` | mouse input |
 | `fill <el> <text>`, `type <text>`, `press <key> [count]` | replace a field's text (or pick a `<select>` option); insert text at the focus; keys and shortcuts: `Enter`, `Escape`, `ArrowDown`, `Control+A`, `Shift+Tab` |
+| `upload <el> <file> [file...]` | set the files of an `<input type=file>` (`change` fires); vistactl makes the paths absolute against its own directory |
 | `wait [--gone] [--timeout ms] <text>` | until the text is in the page, iframes included (or gone) |
+| `wait [--gone] --selector <css>` | until an element matching it is visible (`checkVisibility()`), same-origin iframes included (or none is) |
+| `wait [--gone] --js <expression>` | until the expression is truthy (or falsy); `await` works. While it throws, it's neither: the last error is reported on timeout |
+| `wait --idle [--quiet ms]` | until no request is pending and none started or ended for 500 ms, counted from the wait's start; EventSources and WebSockets don't count |
+| `dialog`, `dialog accept [text]`, `dialog dismiss` | the `alert`/`confirm`/`prompt`/`beforeunload` dialog the page is blocked on; answer it (a prompt accepted without text answers its default) |
 | `screenshot [file] [--full] [--on <el>] [--screen]` | a PNG, by default in `%TEMP%`; `--screen` takes the screen's pixels |
 | `console [--clear]` | console messages, exceptions (thrown objects previewed), navigations |
 | `network [--filter s] [--clear]`, `request <#n> [--full]` | the requests; one, with its response body |
@@ -67,6 +72,10 @@ lives.
 - `screenshot` (DevTools) shows an open unbounded popup where it is in the page, clipped to the
   viewport. `--screen` captures from the screen the window's client area and every visible window it
   owns - so an unbounded popup past the window's edge - and whatever covers them.
+- A dialog blocks the page. The command that opened it succeeds, saying so; from then on every command
+  that needs the page fails at once (rather than timing out) until `dialog` answers it. Dialogs are
+  logged in `console` too.
+- `wait`'s options come before its text or expression: what follows is taken as written.
 - The console and network logs start when the window's view is ready and keep the last 1000 entries.
   Response bodies are kept by the browser for a while only: an old request's may be gone.
 - A text node from a snapshot (`StaticText`) is clicked at the middle of its text.

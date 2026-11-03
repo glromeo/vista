@@ -124,12 +124,12 @@ std::vector<std::string> parse(const std::string& line) {
   const std::string cmd = words.back();
   size_t positional = std::string::npos;
   if (cmd == "eval" || cmd == "js" || cmd == "type" || cmd == "wait") positional = 0;
-  else if (cmd == "fill" || cmd == "cdp") positional = 1;
+  else if (cmd == "fill" || cmd == "cdp" || cmd == "dialog") positional = 1;
   if (positional == std::string::npos) {
     split(line, at, words, SIZE_MAX);
     return words;
   }
-  // its options first: --on <el>, --timeout <ms>, --gone
+  // its options first: --on <el>, --timeout <ms>, --selector <css>, --quiet <ms>, --gone, --js
   for (;;) {
     size_t before = at;
     std::vector<std::string> next;
@@ -139,12 +139,32 @@ std::vector<std::string> parse(const std::string& line) {
       break;
     }
     words.push_back(next[0]);
-    if (next[0] == "--on" || next[0] == "--timeout") split(line, at, words, words.size() + 1);
+    if (next[0] == "--on" || next[0] == "--timeout" || next[0] == "--selector" || next[0] == "--quiet") {
+      split(line, at, words, words.size() + 1);
+    }
   }
   split(line, at, words, words.size() + positional);
   while (at < line.size() && line[at] == ' ') at++;
   if (at < line.size()) words.push_back(line.substr(at));
   return words;
+}
+
+// upload's files are relative to where vistactl runs, not to the app: they go absolute
+void absolutize(std::vector<std::string>& words) {
+  size_t cmd = !words.empty() && words[0].starts_with("@") ? 1 : 0;
+  if (cmd >= words.size() || words[cmd] != "upload") return;
+  bool element = true;
+  for (size_t i = cmd + 1; i < words.size(); i++) {
+    if (words[i].starts_with("--")) continue;
+    if (element) {
+      element = false;
+      continue;
+    }
+    std::wstring path = wide(words[i]);
+    wchar_t full[MAX_PATH * 4];
+    DWORD n = GetFullPathNameW(path.c_str(), MAX_PATH * 4, full, nullptr);
+    if (n > 0 && n < MAX_PATH * 4) words[i] = utf8(std::wstring(full, n));
+  }
 }
 
 bool readLine(std::string& line) {
@@ -195,6 +215,7 @@ int wmain(int argc, wchar_t** argv) {
   if (i < argc) {
     std::vector<std::string> words;
     for (; i < argc; i++) words.push_back(utf8(argv[i]));
+    absolutize(words);
     if (!call(pipe, words, ok, text)) {
       write(stderr, "error: the app closed the connection");
       return 2;
@@ -215,6 +236,7 @@ int wmain(int argc, wchar_t** argv) {
     if (!readLine(line) || line == "exit" || line == "quit!") break;
     auto words = parse(line);
     if (words.empty()) continue;
+    absolutize(words);
     if (!call(pipe, words, ok, text)) {
       write(stderr, "error: the app closed the connection");
       return 2;

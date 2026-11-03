@@ -10,6 +10,7 @@
 #include <filesystem>
 #include <format>
 #include <map>
+#include <optional>
 #include <set>
 #include <unordered_map>
 #include <rapidjson/document.h>
@@ -35,6 +36,17 @@ namespace {
 
 struct Error : std::runtime_error {
   using std::runtime_error::runtime_error;
+};
+
+// The page is blocked on a dialog: not an Error, so that what tries something else on an Error doesn't
+// try it against a page that can't answer
+struct Blocked : std::runtime_error {
+  Blocked(int window, std::string dialog)
+      : std::runtime_error(std::format("the page is blocked on {} - answer it with `dialog accept [text]` or `dialog dismiss`", dialog)),
+        window(window),
+        dialog(std::move(dialog)) {}
+  int window;
+  std::string dialog;  // an alert: "hello"
 };
 
 std::string utf8(std::wstring_view s) {
@@ -151,8 +163,14 @@ struct DevTools {
   std::deque<std::string> console;
   std::deque<std::pair<int, Request>> network;  // by the number `network` shows
   int requests = 0;
+  steady_clock::time_point lastRequest;  // when a request last started or ended: `wait --idle`
   std::atomic<int> navigations{0};
   std::string lastNavigation;  // how the last one ended
+  // An alert, confirm, prompt or beforeunload dialog the page is blocked on, until `dialog` answers it
+  struct Dialog {
+    std::string type, message, defaultPrompt;
+  };
+  std::optional<Dialog> dialog;
 
   // the REPL's thread only, under the command lock: uid -> backend DOM node id
   std::unordered_map<int, int> uids;
@@ -215,6 +233,10 @@ std::string where(const std::string& url, double line) {
 }
 
 void onEvent(DevTools& dt, const std::string& name, const Document& e) {
+  if (name.starts_with("Network.")) {
+    std::lock_guard lock(dt.mutex);
+    dt.lastRequest = steady_clock::now();
+  }
   if (name == "Runtime.consoleAPICalled") {
     std::string text;
     if (const Value* args = member(e, "args"); args && args->IsArray()) {
@@ -240,6 +262,16 @@ void onEvent(DevTools& dt, const std::string& name, const Document& e) {
     dt.log(std::format("[{}] {}{}", str(entry, {"level"}), str(entry, {"text"}), url.empty() ? "" : "  (" + url + ")"));
   } else if (name == "Page.frameNavigated") {
     if (!member(path(e, {"frame"}), "parentId")) dt.log("--- navigated to " + str(e, {"frame", "url"}));
+  } else if (name == "Page.javascriptDialogOpening") {
+    DevTools::Dialog d{str(e, {"type"}), str(e, {"message"}), str(e, {"defaultPrompt"})};
+    {
+      std::lock_guard lock(dt.mutex);
+      dt.dialog = d;
+    }
+    dt.log(std::format("[dialog] {} {}", d.type, quote(d.message)));
+  } else if (name == "Page.javascriptDialogClosed") {
+    std::lock_guard lock(dt.mutex);
+    dt.dialog.reset();
   } else if (name == "Network.requestWillBeSent") {
     std::string url = str(e, {"request", "url"});
     if (url.starts_with("data:")) return;
@@ -285,7 +317,7 @@ void REPL::attach(const WebView* window) {
   auto& view = window->view;
   static const char* events[] = {
       "Runtime.consoleAPICalled", "Runtime.exceptionThrown", "Log.entryAdded", "Page.frameNavigated",
-      "Network.requestWillBeSent", "Network.responseReceived", "Network.loadingFinished", "Network.loadingFailed",
+      "Page.javascriptDialogOpening", "Page.javascriptDialogClosed", "Network.requestWillBeSent", "Network.responseReceived", "Network.loadingFinished", "Network.loadingFailed",
   };
   for (const char* event : events) {
     wil::com_ptr<ICoreWebView2DevToolsProtocolEventReceiver> receiver;
@@ -411,11 +443,25 @@ struct REPL::W {
   ////////////////////////////////////////////////////////////////////////////////////////////////////////////////////
   // The UI thread
 
+  static std::optional<DevTools::Dialog> dialogOf(WebView* w) {
+    if (!w->devtools) return std::nullopt;
+    std::lock_guard lock(w->devtools->mutex);
+    return w->devtools->dialog;
+  }
+
+  static void throwIfBlocked(WebView* w) {
+    if (auto d = dialogOf(w)) {
+      throw Blocked(w->id, std::format("{} {}: {}", d->type == "alert" ? "an" : "a", d->type, quote(d->message)));
+    }
+  }
+
+  // Until `f` is ready; `blockable`: gives up on a dialog opening, which keeps the page from answering
   template <typename T>
-  static T wait(std::future<T>& f, WebView* w, int timeoutMs, const std::string& what) {
+  static T wait(std::future<T>& f, WebView* w, int timeoutMs, const std::string& what, bool blockable = false) {
     const auto until = steady_clock::now() + milliseconds(timeoutMs);
     while (f.wait_for(milliseconds(20)) != std::future_status::ready) {
       if (w->closed) throw Error(std::format("window {} closed", w->id));
+      if (blockable) throwIfBlocked(w);
       if (steady_clock::now() > until) throw Error(what + ": timed out");
     }
     return f.get();
@@ -464,7 +510,8 @@ struct REPL::W {
           }).Get());
       if (FAILED(hr)) reply->set(hr, "");
     });
-    auto [hr, json] = wait(f, w, timeoutMs, method);
+    // a dialog blocks the page, and with it most methods: they'd time out
+    auto [hr, json] = wait(f, w, timeoutMs, method, !method.starts_with("Page.handleJavaScriptDialog"));
     Document d;
     d.Parse(json.c_str());
     if (FAILED(hr)) {
@@ -1008,6 +1055,7 @@ struct REPL::W {
     const auto until = steady_clock::now() + milliseconds(timeoutMs);
     while (d.navigations == before) {
       if (w->closed) throw Error(std::format("window {} closed", w->id));
+      throwIfBlocked(w);  // beforeunload
       if (steady_clock::now() > until) throw Error("the page did not load in time");
       std::this_thread::sleep_for(milliseconds(20));
     }
@@ -1107,7 +1155,51 @@ struct REPL::W {
     return out;
   }
 
+  // A RemoteObject as JS tests it
+  static bool truthy(const Value& r) {
+    const std::string type = str(r, {"type"});
+    if (type == "undefined") return false;
+    if (type == "object") return str(r, {"subtype"}) != "null";
+    if (auto u = str(r, {"unserializableValue"}); !u.empty()) return u != "NaN" && u != "-0" && u != "0n";
+    if (const Value* v = member(r, "value")) {
+      if (v->IsBool()) return v->GetBool();
+      if (v->IsNumber()) return v->GetDouble() != 0;
+      if (v->IsString()) return v->GetStringLength() > 0;
+      if (v->IsNull()) return false;
+    }
+    return true;
+  }
+
+  // Until no request is pending and none has started or ended for `quietMs` - counted from the wait's
+  // start at the earliest, so that what a click just set off has time to start. EventSources and
+  // WebSockets stay open, so they don't count
+  static std::string waitIdle(WebView* w, int quietMs, int timeoutMs) {
+    DevTools& d = dt(w);
+    const auto start = steady_clock::now();
+    const auto until = start + milliseconds(timeoutMs);
+    for (;;) {
+      int pending = 0;
+      std::string example;
+      steady_clock::duration quiet;
+      {
+        std::lock_guard lock(d.mutex);
+        for (auto& [n, r] : d.network) {
+          if (r.done || !r.error.empty() || r.type == "EventSource" || r.type == "WebSocket") continue;
+          if (pending++ == 0) example = std::format("#{} {}", n, r.url);
+        }
+        quiet = steady_clock::now() - std::max(d.lastRequest, start);
+      }
+      if (pending == 0 && quiet >= milliseconds(quietMs)) return "idle";
+      if (steady_clock::now() > until) {
+        throw Error(pending ? std::format("{} request{} still pending after {} ms, {}", pending, pending > 1 ? "s" : "", timeoutMs, example)
+                            : std::format("requests kept coming for {} ms", timeoutMs));
+      }
+      std::this_thread::sleep_for(milliseconds(50));
+    }
+  }
+
   static std::string run(const Words& words);
+  static std::string dispatch(const Words& words);
 
   static constexpr const char* HELP = R"(vista REPL - a command goes to the selected window, or to window N with a leading @N
 
@@ -1124,9 +1216,15 @@ eval [--on <el>] <code>          script in the page, as the DevTools console run
 snapshot                         the accessibility tree, with a [uid] per node: what <el> takes
 click <el> [--double] [--right]  hover <el>   scroll <el> <dy> [dx]   drag <el> <el>
 fill <el> <text>                 replaces a field's text, or picks a <select>'s option
+upload <el> <file> [file...]     sets the files of an <input type=file>
 type <text>                      inserts text where the focus is
 press <key> [count]              Enter, Tab, Escape, ArrowDown, a, Control+A, Shift+Tab, ...
-wait [--gone] [--timeout ms] <text>   until the text is in the page (or gone from it)
+wait [--gone] [--timeout ms] <text>   until the text is in the page (or gone from it), iframes included
+wait [--gone] --selector <css>   until an element matching it is visible (or none is)
+wait [--gone] --js <expression>  until the expression is truthy (or falsy)
+wait --idle [--quiet ms]         until no request is pending, nor started or ended for 500 ms
+dialog [accept [text] | dismiss] the alert, confirm, prompt or beforeunload dialog the page is blocked
+                                 on - other commands on the page fail while one is open
 screenshot [file] [--full] [--on <el>] [--screen]
                                  a PNG (by default in %TEMP%); --screen takes the screen's pixels, with
                                  the unbounded popups DevTools can't see
@@ -1144,6 +1242,21 @@ another window, drag and drop between windows).)";
 };
 
 std::string REPL::W::run(const Words& words) {
+  // A command that opens a dialog - a click on a button calling confirm() - did what it was asked: the
+  // page is blocked from then on, which it reports, but it didn't fail. On a dialog already open, it did
+  std::set<int> blocked;
+  for (auto* w : WebView::windows()) {
+    if (dialogOf(w)) blocked.insert(w->id);
+  }
+  try {
+    return dispatch(words);
+  } catch (const Blocked& b) {
+    if (blocked.contains(b.window)) throw;
+    return std::format("done - and the page opened {}; it's blocked until `dialog accept [text]` or `dialog dismiss`", b.dialog);
+  }
+}
+
+std::string REPL::W::dispatch(const Words& words) {
   if (words.empty()) throw Error("no command - try help");
   size_t i = 0;
   int id = 0;
@@ -1377,30 +1490,84 @@ std::string REPL::W::run(const Words& words) {
   if (cmd == "network") return network(w, args({"filter"}));
   if (cmd == "request") return request(w, args());
   if (cmd == "wait") {
-    auto a = textArgs({"timeout"});
-    const std::string text = join(a.words, 0);
-    if (text.empty()) throw Error("usage: wait [--gone] [--timeout ms] <text>");
+    auto a = textArgs({"timeout", "selector", "quiet"});
     const bool gone = a.has("gone");
     const int timeout = a.number("timeout", 10000);
     const auto until = steady_clock::now() + milliseconds(timeout);
-    const std::string probe =
-        "(() => { const t = " + quote(text) + ";"
-        " const has = doc => (doc.body?.innerText ?? '').includes(t) ||"
-        "   [...doc.querySelectorAll('iframe, frame')].some(f => { try { return !!f.contentDocument && has(f.contentDocument); } catch { return false; } });"
-        " return has(document); })()";
+    if (a.has("idle")) return waitIdle(w, a.number("quiet", 500), timeout);
+
+    // what to look for, as an expression evaluated in the page until it's truthy (or falsy, --gone)
+    std::string probe, what;
+    const std::string text = join(a.words, 0);
+    if (a.has("selector")) {
+      what = "an element matching " + a.get("selector");
+      probe = "(() => { const sel = " + quote(a.get("selector")) + ";"
+              " const has = doc => [...doc.querySelectorAll(sel)].some(el => el.checkVisibility()) ||"
+              "   [...doc.querySelectorAll('iframe, frame')].some(f => { try { return !!f.contentDocument && has(f.contentDocument); } catch { return false; } });"
+              " return has(document); })()";
+    } else if (a.has("js")) {
+      if (text.empty()) throw Error("usage: wait --js <expression>");
+      what = text;
+      probe = text;
+    } else {
+      if (text.empty()) throw Error("usage: wait [--gone] [--timeout ms] <text> | --selector <css> | --js <expression> | --idle");
+      what = quote(text);
+      probe = "(() => { const t = " + quote(text) + ";"
+              " const has = doc => (doc.body?.innerText ?? '').includes(t) ||"
+              "   [...doc.querySelectorAll('iframe, frame')].some(f => { try { return !!f.contentDocument && has(f.contentDocument); } catch { return false; } });"
+              " return has(document); })()";
+    }
+    std::string failure;
     for (;;) {
-      bool found = false;
       try {
-        found = flag(evaluate(w, probe), {"result", "value"});
-      } catch (const Error&) {
-        // between two pages, there is no context to evaluate in for a moment
+        const bool found = truthy(path(evaluate(w, probe, false), {"result"}));
+        failure.clear();
+        if (found != gone) return gone ? "gone" : "found";
+      } catch (const Error& e) {
+        // neither found nor gone: between two pages there is no context to evaluate in for a moment, and
+        // an expression may throw until what it reads exists. A bad selector won't get better
+        if (std::string_view(e.what()).find("is not a valid selector") != std::string_view::npos) throw;
+        failure = e.what();
       }
-      if (found != gone) return gone ? "gone" : "found";
       if (steady_clock::now() > until) {
-        throw Error(std::format("{} {} after {} ms", quote(text), gone ? "is still there" : "not found", timeout));
+        throw Error(std::format("{} {} after {} ms{}", what, gone ? "is still there" : "not found", timeout,
+                                failure.empty() ? "" : " - last error: " + failure));
       }
       std::this_thread::sleep_for(milliseconds(100));
     }
+  }
+  if (cmd == "dialog") {
+    auto a = textArgs();
+    auto d = dialogOf(w);
+    if (a.words.empty()) {
+      if (!d) return "no dialog is open";
+      return std::format("{} {}{}", d->type, quote(d->message), d->type == "prompt" ? " - default " + quote(d->defaultPrompt) : "");
+    }
+    const std::string answer = a.words[0];
+    if (answer != "accept" && answer != "dismiss") throw Error("usage: dialog [accept [text] | dismiss]");
+    if (!d) throw Error("no dialog is open");
+    // a prompt accepted with no text answers its default, as its OK button would
+    const std::string text = a.words.size() > 1 ? join(a.words, 1) : d->defaultPrompt;
+    cdp(w, "Page.handleJavaScriptDialog", std::format(R"({{"accept":{},"promptText":{}}})", answer == "accept", quote(text)));
+    {
+      // before Page.javascriptDialogClosed arrives, so that the next command doesn't find it open
+      std::lock_guard lock(dt(w).mutex);
+      dt(w).dialog.reset();
+    }
+    return std::format("{} the {}", answer == "accept" ? "accepted" : "dismissed", d->type);
+  }
+  if (cmd == "upload") {
+    auto a = args();
+    if (a.words.size() < 2) throw Error("usage: upload <element> <file> [file...]");
+    std::string files;
+    for (size_t i = 1; i < a.words.size(); i++) {
+      const std::filesystem::path p = wide(a.words[i]);
+      if (!p.is_absolute()) throw Error(a.words[i] + ": not an absolute path (vistactl makes paths absolute)");
+      if (!std::filesystem::is_regular_file(p)) throw Error("no file " + a.words[i]);
+      files += (files.empty() ? "" : ",") + quote(a.words[i]);
+    }
+    cdp(w, "DOM.setFileInputFiles", std::format(R"({{"files":[{}],"backendNodeId":{}}})", files, backendOf(w, a.words[0])));
+    return std::format("{} file{} set", a.words.size() - 1, a.words.size() > 2 ? "s" : "");
   }
   if (cmd == "resize") {
     auto a = args();
