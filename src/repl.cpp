@@ -276,11 +276,11 @@ void onEvent(DevTools& dt, const std::string& name, const Document& e) {
 
 }  // namespace
 
-std::shared_ptr<DevTools> Repl::attachable() {
+std::shared_ptr<DevTools> REPL::attachable() {
   return enabled ? std::make_shared<DevTools>() : nullptr;
 }
 
-void Repl::attach(const WebView* window) {
+void REPL::attach(const WebView* window) {
   auto dt = window->devtools;
   auto& view = window->view;
   static const char* events[] = {
@@ -326,7 +326,7 @@ void Repl::attach(const WebView* window) {
       &token);
 }
 
-void Repl::detach(const WebView*) {
+void REPL::detach(const WebView*) {
   std::lock_guard lock(commandMutex);
 }
 
@@ -376,7 +376,7 @@ constexpr int TIMEOUT_MS = 15000;
 
 }  // namespace
 
-struct Repl::W {
+struct REPL::W {
   ////////////////////////////////////////////////////////////////////////////////////////////////////////////////////
   // Windows
 
@@ -404,7 +404,7 @@ struct Repl::W {
   }
 
   static DevTools& dt(WebView* w) {
-    if (!w->devtools) throw Error(std::format("window {} was created before the REPL was enabled", w->id));
+    if (!w->devtools) throw Error(std::format("window {} was created before the REPL was started", w->id));
     return *w->devtools;
   }
 
@@ -1143,7 +1143,7 @@ screen instead, bringing the window to the front: for what only the OS sees (act
 another window, drag and drop between windows).)";
 };
 
-std::string Repl::W::run(const Words& words) {
+std::string REPL::W::run(const Words& words) {
   if (words.empty()) throw Error("no command - try help");
   size_t i = 0;
   int id = 0;
@@ -1449,7 +1449,7 @@ std::string handle(const std::string& message) {
   }
   std::lock_guard lock(commandMutex);
   try {
-    return respond(true, Repl::W::run(words));
+    return respond(true, REPL::W::run(words));
   } catch (const std::exception& e) {
     return respond(false, e.what());
   }
@@ -1484,9 +1484,12 @@ void serve(HANDLE pipe) {
 
 }  // namespace
 
-void Repl::start(std::wstring name) {
+void REPL::start(std::wstring name) {
   bool expected = false;
-  if (!enabled.compare_exchange_strong(expected, true)) return;
+  if (!enabled.compare_exchange_strong(expected, true)) {
+    if (name != pipeName) logger.warn(L"REPL: already serving vista-" + pipeName + L", not vista-" + name);
+    return;
+  }
   pipeName = name;
   std::thread([path = L"\\\\.\\pipe\\vista-" + name] {
     bool first = true;
@@ -1507,15 +1510,4 @@ void Repl::start(std::wstring name) {
       std::thread(serve, pipe).detach();
     }
   }).detach();
-}
-
-void Repl::startFromEnvironment() {
-  static std::once_flag once;
-  std::call_once(once, [] {
-    wchar_t value[128];
-    const DWORD n = GetEnvironmentVariableW(L"VISTA_REPL", value, 128);
-    if (n == 0 && GetLastError() == ERROR_ENVVAR_NOT_FOUND) return;
-    const std::wstring name = n < 128 ? std::wstring(value, n) : L"";
-    start(name.empty() || name == L"1" ? L"vista" : name);
-  });
 }

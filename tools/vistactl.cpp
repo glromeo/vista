@@ -4,9 +4,9 @@
 //                                                          on stderr with exit code 1
 //   vistactl [-n <name>]                                   a REPL: one command per line
 //
-// The app serves \\.\pipe\vista-<name> when started with VISTA_REPL=<name>; the name defaults to
-// VISTA_REPL's value here too, else "vista". vistactl waits for the pipe (10 s by default), so it can
-// follow the app's start at once:  VISTA_REPL=1 app.exe &  vistactl snapshot
+// The app serves \\.\pipe\vista-<name> when created with Options::repl = <name>; the name defaults to
+// "vista". vistactl waits for the pipe (10 s by default), so it can follow the app's start at once:
+//   stories.exe --repl &  vistactl snapshot
 // `vistactl help` lists the commands.
 #include <windows.h>
 #include <cstdio>
@@ -182,15 +182,11 @@ int wmain(int argc, wchar_t** argv) {
     else if (a == L"--wait" && i + 1 < argc) waitSeconds = _wtoi(argv[++i]);
     else break;
   }
-  if (name.empty()) {
-    wchar_t value[128];
-    DWORD n = GetEnvironmentVariableW(L"VISTA_REPL", value, 128);
-    name = n > 0 && n < 128 && std::wstring(value, n) != L"1" ? std::wstring(value, n) : L"vista";
-  }
+  if (name.empty()) name = L"vista";
   const std::wstring path = L"\\\\.\\pipe\\vista-" + name;
   HANDLE pipe = connect(path, waitSeconds);
   if (pipe == INVALID_HANDLE_VALUE) {
-    write(stderr, "error: no vista app serves " + utf8(path) + " - start it with VISTA_REPL=" + utf8(name));
+    write(stderr, "error: no vista app serves " + utf8(path) + " - is the app running, with Options::repl = \"" + utf8(name) + "\"?");
     return 2;
   }
 

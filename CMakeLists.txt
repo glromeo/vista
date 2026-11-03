@@ -97,7 +97,7 @@ set_target_properties(stories PROPERTIES
         RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/bin"
 )
 
-# --- vistactl: drives a vista app through its REPL (VISTA_REPL=<name>) ---
+# --- vistactl: drives a vista app through its REPL (Options::repl) ---
 
 add_executable(vistactl "${CMAKE_CURRENT_SOURCE_DIR}/tools/vistactl.cpp")
 

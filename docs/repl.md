@@ -5,21 +5,23 @@ window of a vista app much as DevTools would: run script, read the accessibility
 take screenshots, read the console and the network log.
 
 ```sh
-VISTA_REPL=1 build/bin/Debug/stories.exe &      # or any app built on vista
-vistactl snapshot                               # waits for the app's pipe, up to 10 s
+build/bin/Debug/stories.exe --repl &     # test_main takes --repl too
+vistactl snapshot                        # waits for the app's pipe, up to 10 s
 vistactl click 16
 vistactl wait "value: 3"
-vistactl screenshot                             # prints the PNG's path
+vistactl screenshot                      # prints the PNG's path
 ```
 
 ## How it works
 
-- `VISTA_REPL=<name>` in the environment (or `WebView::enableRepl(L"<name>")` before the first window)
-  makes the app serve `\\.\pipe\vista-<name>`; `1` or empty means `vista`. Off by default. Only local
-  clients of the same user can connect (the pipe's default security, remote clients rejected).
+- An app turns it on for a window it creates: `new WebView({.repl = L"<name>"})` starts serving
+  `\\.\pipe\vista-<name>`. Off by default. Once per process: from then on every window can be driven,
+  those the page opens included; windows created before can't. Only local clients of the same user can
+  connect (the pipe's default security, remote clients rejected). `stories` and `test_main` set it
+  with `--repl` (name `vista`) or `--repl=<name>`.
 - `vistactl [-n <name>] [--wait <s>] <command> [args...]` sends one command and prints the reply: on
   stdout with exit code 0, or `error: ...` on stderr with exit code 1; 2 if no app serves the pipe. The
-  name defaults to `VISTA_REPL`'s value, else `vista`. With no command, it reads one command per line
+  name defaults to `vista`. With no command, it reads one command per line
   from stdin: an interactive REPL, or a script piped in. There, what follows `eval`, `type`, `wait`,
   `fill <el>` and `cdp <method>` is passed as written, quotes included.
 - Wire format, for clients other than vistactl: the pipe is in message mode; a request is a JSON array
@@ -68,6 +70,6 @@ lives.
 - The console and network logs start when the window's view is ready and keep the last 1000 entries.
   Response bodies are kept by the browser for a while only: an old request's may be gone.
 - A text node from a snapshot (`StaticText`) is clicked at the middle of its text.
-- Windows created before the REPL was enabled are listed but can't be driven.
+- Windows created before the REPL was started are listed but can't be driven.
 - `eval` runs in the main frame; reach into a same-origin iframe through
   `document.querySelector("iframe").contentDocument`, or with `--on` and an element in it.

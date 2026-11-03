@@ -44,6 +44,9 @@ struct Options {
   std::wstring webRoot = L"web";  // Path to web content directory (relative to working directory or absolute)
   std::wstring state = L"null";   // JSON handed to the page as chrome.vista.state
   std::optional<Placement> placement;  // Overrides x, y, width and height - unless it is on no monitor
+  // Non-empty: serves the REPL as \\.\pipe\vista-<repl>, through which an agent drives every window as
+  // DevTools would - see docs/repl.md and vistactl. Once per process: windows created before it are left out
+  std::wstring repl;
 };
 
 struct Task {
@@ -61,11 +64,11 @@ struct DragInfo {
 };
 
 class WebView {
-  friend class Repl;
+  friend class REPL;
 
   // 1, 2, ... in order of creation: how the REPL names windows
   const int id;
-  // The REPL's, if it was enabled before this window was created; set once, in the constructor
+  // The REPL's, if it was started by the time this window was created; set once, in the constructor
   std::shared_ptr<DevTools> devtools;
 
   std::thread uiThread;
@@ -143,7 +146,4 @@ public:
   // Process-wide - every window shares one browser process, whose environments must agree on them -
   // so set it before the first window; WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS adds to it
   static void setBrowserArguments(std::wstring args);
-  // Lets an agent drive every window through \\.\pipe\vista-<name> - see repl.cpp and vistactl.
-  // Also enabled by the environment variable VISTA_REPL=<name>. Windows created before it are left out
-  static void enableRepl(std::wstring name = L"vista");
 };

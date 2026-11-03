@@ -3,9 +3,11 @@
 #include <windows.h>
 #include <iostream>
 #include <string>
+#include <vector>
 
 
-// test_main [webRoot [page]] - e.g. `test_main web unbounded.html` for the unbounded-element probe
+// test_main [--repl[=name]] [webRoot [page]] - e.g. `test_main web unbounded.html` for the unbounded-element
+// probe. --repl serves the REPL (docs/repl.md) as \\.\pipe\vista-<name>, "vista" by default
 int wmain(int argc, wchar_t** argv)
 {
     // Set log level (default is INFO)
@@ -13,6 +15,15 @@ int wmain(int argc, wchar_t** argv)
     logger.setLevel(LogLevel::TRACE); // See all messages
 
     logger.info("Vista WebView2 application starting...");
+
+    std::wstring repl;
+    std::vector<std::wstring> args;
+    for (int i = 1; i < argc; i++) {
+        std::wstring a = argv[i];
+        if (a == L"--repl") repl = L"vista";
+        else if (a.starts_with(L"--repl=")) repl = a.substr(7);
+        else args.push_back(a);
+    }
 
     // Unbounded elements (el.showUnboundedElement()): elements drawn in a popup surface of their own,
     // past the window's bounds. The --enable-blink-features switches don't expose the API; this does
@@ -24,10 +35,11 @@ int wmain(int argc, wchar_t** argv)
     auto view = new WebView({
         .x = 100,
         .y = 100,
-        .webRoot = argc > 1 ? argv[1] : L"D:/Workspace/wizkit/packages/desktop/vista/build"
+        .webRoot = args.size() > 0 ? args[0] : L"D:/Workspace/wizkit/packages/desktop/vista/build",
+        .repl = repl,
     });
 
-    std::wstring url = L"https://web.local/" + std::wstring(argc > 2 ? argv[2] : L"index.html");
+    std::wstring url = L"https://web.local/" + (args.size() > 1 ? args[1] : std::wstring(L"index.html"));
     logger.info(L"Navigating to: " + url);
     view->navigateTo(url);
 

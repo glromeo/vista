@@ -45,10 +45,6 @@ void WebView::setBrowserArguments(std::wstring args) {
   browserArguments = std::move(args);
 }
 
-void WebView::enableRepl(std::wstring name) {
-  Repl::start(std::move(name));
-}
-
 std::vector<WebView *> WebView::windows() {
   std::lock_guard lock(registryMutex);
   return registry;
@@ -61,8 +57,8 @@ void WebView::adopt(std::unique_ptr<WebView> window) {
 
 WebView::WebView(Options opts) : id(nextId++), opts(std::move(opts)), env(nullptr), ctrl(nullptr), view(nullptr) {
   initProcessContext();
-  Repl::startFromEnvironment();
-  devtools = Repl::attachable();
+  if (!this->opts.repl.empty()) REPL::start(this->opts.repl);
+  devtools = REPL::attachable();
   {
     std::lock_guard lock(registryMutex);
     registry.push_back(this);
@@ -144,7 +140,7 @@ WebView::WebView(Options opts) : id(nextId++), opts(std::move(opts)), env(nullpt
 }
 
 WebView::~WebView() {
-  if (devtools) Repl::detach(this);
+  if (devtools) REPL::detach(this);
   close();
   std::lock_guard lock(registryMutex);
   std::erase(registry, this);
@@ -338,7 +334,7 @@ void WebView::onReady() const {
     setupWebResources(ext);
     setupWebInterop(ext);
   }
-  if (devtools) Repl::attach(this);
+  if (devtools) REPL::attach(this);
 
   onResize();
   SIGNAL_TASKS();

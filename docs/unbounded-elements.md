@@ -188,7 +188,7 @@ build/bin/Debug/test_main.exe D:/Workspace/vista/web unbounded.html
 ```
 
 `web/unbounded.html` has a button that opens a 13-item menu taller than the window, and logs support,
-`toggle` events, item clicks and rejections. To script it, run with `VISTA_REPL=1` and use `vistactl` (docs/repl.md). DevTools mouse input reaches
+`toggle` events, item clicks and rejections. To script it, run `stories --repl` and use `vistactl` (docs/repl.md). DevTools mouse input reaches
 the popup, also past the window's edge: a `vistactl click` on an option below the window fires its
 `click` (re-tested 2026-11-03 - the spike had found otherwise, sending CDP clicks at the page widget
 from outside).

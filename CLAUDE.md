@@ -93,12 +93,12 @@ Popups (menus, dropdowns) are drawn with Chromium's experimental `el.showUnbound
 
 ### REPL (`src/repl.cpp`, `tools/vistactl.cpp`, `docs/repl.md`)
 
-Lets an agent without MCP drive every window as DevTools would. `VISTA_REPL=<name>` (or `WebView::enableRepl()` before the first window) serves `\\.\pipe\vista-<name>` (`1`/empty → `vista`); `vistactl [-n name] <command> [args]` sends one command per call (no command: one per stdin line). Commands: `windows`/`select`/`open`/`close`/`quit`, `navigate`/`back`/`forward`/`reload`, `eval`, `snapshot` (accessibility tree with uids, same-origin iframes nested), `click`/`hover`/`scroll`/`drag`/`fill`/`type`/`press`, `wait`, `screenshot` (`--screen` from the screen, unbounded popups included), `console`, `network`/`request`, `resize`, raw `cdp`
-- Wire: message-mode pipe; request = JSON array of strings, reply = `{ok, text}`. One command at a time (`commandMutex`); a window's destructor waits for it (`Repl::detach`)
-- All through `CallDevToolsProtocolMethod` on the window's UI thread (`Repl::W::cdp` posts and waits on a future, aborting if the window closes); per-window `DevTools` state (console/network logs from event receivers, snapshot uids) is created in the constructor when the REPL is on, attached in `onReady()`
-- `Repl` is `WebView`'s friend; the commands live in its nested `Repl::W`. Windows have an `id` (1, 2, … in creation order)
+Lets an agent without MCP drive every window as DevTools would. A window created with `Options::repl = L"<name>"` starts serving `\\.\pipe\vista-<name>` (once per process; windows created before that can't be driven, later ones all can); `vistactl [-n name] <command> [args]` (name defaults to `vista`) sends one command per call (no command: one per stdin line). Commands: `windows`/`select`/`open`/`close`/`quit`, `navigate`/`back`/`forward`/`reload`, `eval`, `snapshot` (accessibility tree with uids, same-origin iframes nested), `click`/`hover`/`scroll`/`drag`/`fill`/`type`/`press`, `wait`, `screenshot` (`--screen` from the screen, unbounded popups included), `console`, `network`/`request`, `resize`, raw `cdp`
+- Wire: message-mode pipe; request = JSON array of strings, reply = `{ok, text}`. One command at a time (`commandMutex`); a window's destructor waits for it (`REPL::detach`)
+- All through `CallDevToolsProtocolMethod` on the window's UI thread (`REPL::W::cdp` posts and waits on a future, aborting if the window closes); per-window `DevTools` state (console/network logs from event receivers, snapshot uids) is created in the constructor when the REPL is on, attached in `onReady()`
+- `REPL` is `WebView`'s friend; the commands live in its nested `REPL::W`. Windows have an `id` (1, 2, … in creation order)
 - DevTools input reaches unbounded popups even past the window's edge; `DOM.getContentQuads` reports iframe content in main-frame coordinates; text nodes have no quads (a range's box is used instead)
-- Test by running an app with `VISTA_REPL=1` and driving it with `vistactl`; `vistactl quit` closes it
+- Test by running `stories --repl` or `test_main --repl` (`--repl=<name>` for another pipe) and driving it with `vistactl`; `vistactl quit` closes it
 
 ### Lifecycle
 
@@ -122,9 +122,9 @@ Lets an agent without MCP drive every window as DevTools would. `VISTA_REPL=<nam
 - **src/repl.h/cpp**, **tools/vistactl.cpp**: the REPL and its client
 - **src/logger.h**: global `logger` with levels (`TRACE`..`ERROR`), `std::format`-style messages, narrow and wide strings
 - **src/sync.h/cpp**: condition variable wrapper (unused, not compiled)
-- **test/main.cpp**: `test_main [webRoot [page]]` — by default opens one window on `https://web.local/index.html` with the hard-coded `webRoot` `D:/Workspace/wizkit/packages/desktop/vista/build` (wizkit's dock demo — build it with `npm run build` there first), then `WebView::joinAll()`. The demo restores its saved workspace (localStorage keys `wk-workspace:vista-dock:*` in the `test_main.exe.WebView2` profile next to the exe) and, on a first run, opens a second window itself
-- **test/stories.cpp** (`stories [url]`): opens `http://localhost:3000/stories.html`, `@wizkit/components`' story viewer, served by `npm start` in `wizkit/packages/components` (start it first). Its stories render in a same-origin `<iframe>`. In vista the viewer draws `@wizkit/desktop`'s `TitleBar`, which moves, maximizes and closes the window. It's where wizkit's `Dropdown` (unbounded menu) is tried out
-- To drive the pages from scripts: `VISTA_REPL=1` and `vistactl` (see REPL above). Or the remote debugging port: run with `WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS=--remote-debugging-port=9333`; `http://localhost:9333/json/list` lists one page target per window (CDP `Runtime.evaluate` over its websocket)
+- **test/main.cpp**: `test_main [--repl[=name]] [webRoot [page]]` — by default opens one window on `https://web.local/index.html` with the hard-coded `webRoot` `D:/Workspace/wizkit/packages/desktop/vista/build` (wizkit's dock demo — build it with `npm run build` there first), then `WebView::joinAll()`. The demo restores its saved workspace (localStorage keys `wk-workspace:vista-dock:*` in the `test_main.exe.WebView2` profile next to the exe) and, on a first run, opens a second window itself
+- **test/stories.cpp** (`stories [--repl[=name]] [url]`): opens `http://localhost:3000/stories.html`, `@wizkit/components`' story viewer, served by `npm start` in `wizkit/packages/components` (start it first). Its stories render in a same-origin `<iframe>`. In vista the viewer draws `@wizkit/desktop`'s `TitleBar`, which moves, maximizes and closes the window. It's where wizkit's `Dropdown` (unbounded menu) is tried out
+- To drive the pages from scripts: `--repl` and `vistactl` (see REPL above). Or the remote debugging port: run with `WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS=--remote-debugging-port=9333`; `http://localhost:9333/json/list` lists one page target per window (CDP `Runtime.evaluate` over its websocket)
 - **test/example.cpp**: reference showing direct WebView2 API usage (not compiled)
 - **web/**: the original plain-HTML demo frontend (`index.html` draws a title bar using `window.chrome.vista`); no longer what `test/main.cpp` shows
 
@@ -147,6 +147,7 @@ struct Options {
   int y = CW_USEDEFAULT;
   std::wstring webRoot = L"web";  // relative to working directory, or absolute
   std::wstring state = L"null";   // raw JSON → chrome.vista.state
+  std::wstring repl;              // non-empty: serves the REPL as \\.\pipe\vista-<repl>
 };
 
 auto view = new WebView({.webRoot = L"D:/myapp/html"});
