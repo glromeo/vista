@@ -1,0 +1,1521 @@
+#include "repl.h"
+#include "webview.h"
+#include "logger.h"
+#include <wrl.h>
+#include <wincrypt.h>
+#include <wincodec.h>
+#include <algorithm>
+#include <chrono>
+#include <deque>
+#include <filesystem>
+#include <format>
+#include <map>
+#include <set>
+#include <unordered_map>
+#include <rapidjson/document.h>
+#include <rapidjson/prettywriter.h>
+#include <rapidjson/stringbuffer.h>
+#include <rapidjson/writer.h>
+
+using namespace Microsoft::WRL;
+using namespace std::chrono;
+using rapidjson::Document;
+using rapidjson::Value;
+
+////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////
+//
+// Wire protocol, on \\.\pipe\vista-<name> in message mode:
+//   request:  a JSON array of strings, the command's words  ["click", "12"]
+//   response: {"ok": true|false, "text": "..."}
+// A connection may send any number of requests, one at a time. vistactl is the client.
+//
+////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////
+
+namespace {
+
+struct Error : std::runtime_error {
+  using std::runtime_error::runtime_error;
+};
+
+std::string utf8(std::wstring_view s) {
+  if (s.empty()) return {};
+  int n = WideCharToMultiByte(CP_UTF8, 0, s.data(), static_cast<int>(s.size()), nullptr, 0, nullptr, nullptr);
+  std::string out(n, '\0');
+  WideCharToMultiByte(CP_UTF8, 0, s.data(), static_cast<int>(s.size()), out.data(), n, nullptr, nullptr);
+  return out;
+}
+
+std::wstring wide(std::string_view s) {
+  if (s.empty()) return {};
+  int n = MultiByteToWideChar(CP_UTF8, 0, s.data(), static_cast<int>(s.size()), nullptr, 0);
+  std::wstring out(n, L'\0');
+  MultiByteToWideChar(CP_UTF8, 0, s.data(), static_cast<int>(s.size()), out.data(), n);
+  return out;
+}
+
+// rapidjson asserts - aborting - on a getter of the wrong type: everything read goes through these
+const Value* member(const Value& v, const char* key) {
+  if (!v.IsObject()) return nullptr;
+  auto it = v.FindMember(key);
+  return it == v.MemberEnd() ? nullptr : &it->value;
+}
+
+const Value& path(const Value& v, std::initializer_list<const char*> keys) {
+  static const Value null;
+  const Value* at = &v;
+  for (auto key : keys) {
+    at = member(*at, key);
+    if (!at) return null;
+  }
+  return *at;
+}
+
+std::string str(const Value& v, std::initializer_list<const char*> keys = {}, std::string fallback = "") {
+  const Value& at = path(v, keys);
+  return at.IsString() ? std::string(at.GetString(), at.GetStringLength()) : fallback;
+}
+
+double num(const Value& v, std::initializer_list<const char*> keys = {}, double fallback = 0) {
+  const Value& at = path(v, keys);
+  return at.IsNumber() ? at.GetDouble() : fallback;
+}
+
+bool flag(const Value& v, std::initializer_list<const char*> keys = {}) {
+  const Value& at = path(v, keys);
+  return at.IsBool() && at.GetBool();
+}
+
+std::string serialize(const Value& v, bool pretty = false) {
+  rapidjson::StringBuffer buffer;
+  if (pretty) {
+    rapidjson::PrettyWriter<rapidjson::StringBuffer> writer(buffer);
+    writer.SetIndent(' ', 2);
+    v.Accept(writer);
+  } else {
+    rapidjson::Writer<rapidjson::StringBuffer> writer(buffer);
+    v.Accept(writer);
+  }
+  return {buffer.GetString(), buffer.GetSize()};
+}
+
+// A JSON string literal
+std::string quote(std::string_view s) {
+  rapidjson::StringBuffer buffer;
+  rapidjson::Writer<rapidjson::StringBuffer> writer(buffer);
+  writer.String(s.data(), static_cast<rapidjson::SizeType>(s.size()));
+  return buffer.GetString();
+}
+
+std::string fmt(double d) {
+  return d == static_cast<long long>(d) ? std::to_string(static_cast<long long>(d)) : std::format("{:.2f}", d);
+}
+
+std::string join(const std::vector<std::string>& words, size_t from, const char* sep = " ") {
+  std::string out;
+  for (size_t i = from; i < words.size(); i++) {
+    if (i > from) out += sep;
+    out += words[i];
+  }
+  return out;
+}
+
+bool isInteger(const std::string& s) {
+  return !s.empty() && std::all_of(s.begin(), s.end(), [](char c) { return c >= '0' && c <= '9'; });
+}
+
+int integer(const std::string& s, const char* what) {
+  if (!isInteger(s)) throw Error(std::format("{} must be a number: {}", what, s));
+  return std::stoi(s);
+}
+
+}  // namespace
+
+////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////
+//
+// Per-window state
+//
+////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////
+
+struct Request {
+  std::string id, method, url, type, mime, error;
+  int status = 0;
+  double size = -1;
+  bool done = false;
+};
+
+struct DevTools {
+  static constexpr size_t MAX_CONSOLE = 1000;
+  static constexpr size_t MAX_NETWORK = 1000;
+
+  std::mutex mutex;  // the logs: written on the UI thread, read by the REPL's
+  std::deque<std::string> console;
+  std::deque<std::pair<int, Request>> network;  // by the number `network` shows
+  int requests = 0;
+  std::atomic<int> navigations{0};
+  std::string lastNavigation;  // how the last one ended
+
+  // the REPL's thread only, under the command lock: uid -> backend DOM node id
+  std::unordered_map<int, int> uids;
+
+  std::vector<wil::com_ptr<ICoreWebView2DevToolsProtocolEventReceiver>> receivers;
+
+  void log(std::string line) {
+    std::lock_guard lock(mutex);
+    console.push_back(std::move(line));
+    if (console.size() > MAX_CONSOLE) console.pop_front();
+  }
+
+  Request* request(const std::string& id) {
+    for (auto it = network.rbegin(); it != network.rend(); ++it) {
+      if (it->second.id == id) return &it->second;
+    }
+    return nullptr;
+  }
+};
+
+namespace {
+
+std::atomic<bool> enabled{false};
+std::wstring pipeName;
+// one command at a time, across connections; a window's destructor waits for it
+std::mutex commandMutex;
+int current = 0;  // the window commands go to by default; 0: the first one
+int screenshots = 0;
+
+// An object's properties, as far as its preview goes: {a: 1, b: Object}; empty without one
+std::string preview(const Value& object) {
+  const Value& props = path(object, {"preview", "properties"});
+  if (!props.IsArray() || str(object, {"subtype"}) == "error") return "";
+  const bool array = str(object, {"subtype"}) == "array";
+  std::string shown;
+  for (auto& p : props.GetArray()) {
+    if (!shown.empty()) shown += ", ";
+    std::string value = str(p, {"value"});
+    if (str(p, {"type"}) == "string") value = quote(value);
+    shown += array ? value : std::format("{}: {}", str(p, {"name"}), value);
+  }
+  if (flag(object, {"preview", "overflow"})) shown += ", ...";
+  return array ? "[" + shown + "]" : "{" + shown + "}";
+}
+
+// A console argument as the console shows it
+std::string describe(const Value& arg) {
+  if (const Value* v = member(arg, "value")) {
+    return v->IsString() ? std::string(v->GetString(), v->GetStringLength()) : serialize(*v);
+  }
+  if (auto u = str(arg, {"unserializableValue"}); !u.empty()) return u;
+  if (auto p = preview(arg); !p.empty()) return p;
+  if (auto d = str(arg, {"description"}); !d.empty()) return d;
+  return str(arg, {"type"}, "?");
+}
+
+std::string where(const std::string& url, double line) {
+  if (url.empty()) return "";
+  return std::format("  ({}:{})", url, fmt(line + 1));
+}
+
+void onEvent(DevTools& dt, const std::string& name, const Document& e) {
+  if (name == "Runtime.consoleAPICalled") {
+    std::string text;
+    if (const Value* args = member(e, "args"); args && args->IsArray()) {
+      for (auto& arg : args->GetArray()) {
+        if (!text.empty()) text += ' ';
+        text += describe(arg);
+      }
+    }
+    const Value& frames = path(e, {"stackTrace", "callFrames"});
+    std::string at;
+    if (frames.IsArray() && !frames.Empty()) at = where(str(frames[0], {"url"}), num(frames[0], {"lineNumber"}));
+    dt.log(std::format("[{}] {}{}", str(e, {"type"}, "log"), text, at));
+  } else if (name == "Runtime.exceptionThrown") {
+    const Value& d = path(e, {"exceptionDetails"});
+    const Value& ex = path(d, {"exception"});
+    // an Error's description is its stack; anything else thrown is shown by its properties
+    std::string text = preview(ex);
+    if (text.empty()) text = describe(ex);
+    dt.log(std::format("[exception] {} {}{}", str(d, {"text"}, "Uncaught"), text, where(str(d, {"url"}), num(d, {"lineNumber"}))));
+  } else if (name == "Log.entryAdded") {
+    const Value& entry = path(e, {"entry"});
+    std::string url = str(entry, {"url"});
+    dt.log(std::format("[{}] {}{}", str(entry, {"level"}), str(entry, {"text"}), url.empty() ? "" : "  (" + url + ")"));
+  } else if (name == "Page.frameNavigated") {
+    if (!member(path(e, {"frame"}), "parentId")) dt.log("--- navigated to " + str(e, {"frame", "url"}));
+  } else if (name == "Network.requestWillBeSent") {
+    std::string url = str(e, {"request", "url"});
+    if (url.starts_with("data:")) return;
+    std::lock_guard lock(dt.mutex);
+    // a redirect sends the same id again
+    if (Request* r = dt.request(str(e, {"requestId"})); r && member(e, "redirectResponse")) {
+      r->status = static_cast<int>(num(e, {"redirectResponse", "status"}));
+      r->done = true;
+    }
+    Request r{.id = str(e, {"requestId"}), .method = str(e, {"request", "method"}), .url = url, .type = str(e, {"type"})};
+    dt.network.emplace_back(++dt.requests, std::move(r));
+    if (dt.network.size() > DevTools::MAX_NETWORK) dt.network.pop_front();
+  } else if (name == "Network.responseReceived") {
+    std::lock_guard lock(dt.mutex);
+    if (Request* r = dt.request(str(e, {"requestId"}))) {
+      r->status = static_cast<int>(num(e, {"response", "status"}));
+      r->mime = str(e, {"response", "mimeType"});
+      if (r->type.empty()) r->type = str(e, {"type"});
+    }
+  } else if (name == "Network.loadingFinished") {
+    std::lock_guard lock(dt.mutex);
+    if (Request* r = dt.request(str(e, {"requestId"}))) {
+      r->size = num(e, {"encodedDataLength"}, -1);
+      r->done = true;
+    }
+  } else if (name == "Network.loadingFailed") {
+    std::lock_guard lock(dt.mutex);
+    if (Request* r = dt.request(str(e, {"requestId"}))) {
+      r->error = flag(e, {"canceled"}) ? "canceled" : str(e, {"errorText"}, "failed");
+      r->done = true;
+    }
+  }
+}
+
+}  // namespace
+
+std::shared_ptr<DevTools> Repl::attachable() {
+  return enabled ? std::make_shared<DevTools>() : nullptr;
+}
+
+void Repl::attach(const WebView* window) {
+  auto dt = window->devtools;
+  auto& view = window->view;
+  static const char* events[] = {
+      "Runtime.consoleAPICalled", "Runtime.exceptionThrown", "Log.entryAdded", "Page.frameNavigated",
+      "Network.requestWillBeSent", "Network.responseReceived", "Network.loadingFinished", "Network.loadingFailed",
+  };
+  for (const char* event : events) {
+    wil::com_ptr<ICoreWebView2DevToolsProtocolEventReceiver> receiver;
+    if (FAILED(view->GetDevToolsProtocolEventReceiver(wide(event).c_str(), &receiver))) continue;
+    std::string name = event;
+    EventRegistrationToken token;
+    receiver->add_DevToolsProtocolEventReceived(
+        Callback<ICoreWebView2DevToolsProtocolEventReceivedEventHandler>(
+            [dt, name](ICoreWebView2*, ICoreWebView2DevToolsProtocolEventReceivedEventArgs* args) -> HRESULT {
+              wil::unique_cotaskmem_string json;
+              if (SUCCEEDED(args->get_ParameterObjectAsJson(&json))) {
+                Document e;
+                if (!e.Parse(utf8(json.get()).c_str()).HasParseError()) onEvent(*dt, name, e);
+              }
+              return S_OK;
+            }).Get(),
+        &token);
+    dt->receivers.push_back(std::move(receiver));
+  }
+  for (const wchar_t* domain : {L"Runtime.enable", L"Log.enable", L"Network.enable", L"Page.enable"}) {
+    view->CallDevToolsProtocolMethod(domain, L"{}", nullptr);
+  }
+  EventRegistrationToken token;
+  view->add_NavigationCompleted(
+      Callback<ICoreWebView2NavigationCompletedEventHandler>(
+          [dt](ICoreWebView2*, ICoreWebView2NavigationCompletedEventArgs* args) -> HRESULT {
+            BOOL success = FALSE;
+            args->get_IsSuccess(&success);
+            COREWEBVIEW2_WEB_ERROR_STATUS status{};
+            args->get_WebErrorStatus(&status);
+            {
+              std::lock_guard lock(dt->mutex);
+              dt->lastNavigation = success ? "ok" : std::format("failed (web error status {})", static_cast<int>(status));
+            }
+            dt->navigations++;
+            return S_OK;
+          }).Get(),
+      &token);
+}
+
+void Repl::detach(const WebView*) {
+  std::lock_guard lock(commandMutex);
+}
+
+////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////
+//
+// Commands
+//
+////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////
+
+namespace {
+
+using Words = std::vector<std::string>;
+
+// Options out of a command's words: `--name value` and bare `--flag`s
+struct Args {
+  Words words;
+  std::map<std::string, std::string> options;
+
+  Args(const Words& all, size_t from, std::set<std::string> withValue) {
+    for (size_t i = from; i < all.size(); i++) {
+      const std::string& w = all[i];
+      if (w.starts_with("--") && w.size() > 2) {
+        std::string name = w.substr(2);
+        if (withValue.contains(name)) {
+          if (i + 1 >= all.size()) throw Error("--" + name + " needs a value");
+          options[name] = all[++i];
+        } else {
+          options[name] = "";
+        }
+      } else {
+        words.push_back(w);
+      }
+    }
+  }
+
+  bool has(const std::string& name) const { return options.contains(name); }
+  std::string get(const std::string& name, std::string fallback = "") const {
+    auto it = options.find(name);
+    return it == options.end() ? fallback : it->second;
+  }
+  int number(const std::string& name, int fallback) const {
+    return has(name) ? integer(get(name), ("--" + name).c_str()) : fallback;
+  }
+};
+
+constexpr int TIMEOUT_MS = 15000;
+
+}  // namespace
+
+struct Repl::W {
+  ////////////////////////////////////////////////////////////////////////////////////////////////////////////////////
+  // Windows
+
+  static WebView* find(int id) {
+    for (auto* w : WebView::windows()) {
+      if (w->id == id && !w->closed) return w;
+    }
+    return nullptr;
+  }
+
+  // The window `@id` names, or else the selected one, or else the first
+  static WebView* target(int id) {
+    if (id) {
+      if (auto* w = find(id)) return w;
+      throw Error(std::format("no window {}", id));
+    }
+    if (auto* w = find(current)) return w;
+    for (auto* w : WebView::windows()) {
+      if (!w->closed) {
+        current = w->id;
+        return w;
+      }
+    }
+    throw Error("no window is open");
+  }
+
+  static DevTools& dt(WebView* w) {
+    if (!w->devtools) throw Error(std::format("window {} was created before the REPL was enabled", w->id));
+    return *w->devtools;
+  }
+
+  ////////////////////////////////////////////////////////////////////////////////////////////////////////////////////
+  // The UI thread
+
+  template <typename T>
+  static T wait(std::future<T>& f, WebView* w, int timeoutMs, const std::string& what) {
+    const auto until = steady_clock::now() + milliseconds(timeoutMs);
+    while (f.wait_for(milliseconds(20)) != std::future_status::ready) {
+      if (w->closed) throw Error(std::format("window {} closed", w->id));
+      if (steady_clock::now() > until) throw Error(what + ": timed out");
+    }
+    return f.get();
+  }
+
+  // Runs `fn` on the window's UI thread - once its view is ready - and waits for what it returns
+  template <typename FN>
+  static auto onUi(WebView* w, FN fn, int timeoutMs = TIMEOUT_MS) -> decltype(fn()) {
+    using T = decltype(fn());
+    auto p = std::make_shared<std::promise<T>>();
+    auto f = p->get_future();
+    w->post([p, fn = std::move(fn)]() mutable {
+      try {
+        if constexpr (std::is_void_v<T>) {
+          fn();
+          p->set_value();
+        } else {
+          p->set_value(fn());
+        }
+      } catch (...) {
+        p->set_exception(std::current_exception());
+      }
+    });
+    return wait(f, w, timeoutMs, "the window");
+  }
+
+  struct Reply {
+    std::promise<std::pair<HRESULT, std::string>> promise;
+    std::atomic<bool> done{false};
+    void set(HRESULT hr, std::string json) {
+      if (!done.exchange(true)) promise.set_value({hr, std::move(json)});
+    }
+  };
+
+  // A DevTools protocol method, through WebView2: no remote debugging port
+  static Document cdp(WebView* w, const std::string& method, const std::string& params = "{}", int timeoutMs = TIMEOUT_MS) {
+    auto reply = std::make_shared<Reply>();
+    auto f = reply->promise.get_future();
+    w->post([w, reply, m = wide(method), ps = wide(params)] {
+      if (!w->view) return reply->set(E_ABORT, R"({"message":"window closed"})");
+      HRESULT hr = w->view->CallDevToolsProtocolMethod(
+          m.c_str(), ps.c_str(),
+          Callback<ICoreWebView2CallDevToolsProtocolMethodCompletedHandler>([reply](HRESULT hr, LPCWSTR json) -> HRESULT {
+            reply->set(hr, json ? utf8(json) : "");
+            return S_OK;
+          }).Get());
+      if (FAILED(hr)) reply->set(hr, "");
+    });
+    auto [hr, json] = wait(f, w, timeoutMs, method);
+    Document d;
+    d.Parse(json.c_str());
+    if (FAILED(hr)) {
+      std::string message = d.HasParseError() ? json : str(d, {"error", "message"}, str(d, {"message"}, json));
+      throw Error(std::format("{}: {}", method, message.empty() ? std::format("error {:#x}", static_cast<unsigned>(hr)) : message));
+    }
+    if (d.HasParseError()) throw Error(method + ": unreadable reply");
+    return d;
+  }
+
+  ////////////////////////////////////////////////////////////////////////////////////////////////////////////////////
+  // Script
+
+  // A RemoteObject as the REPL prints it
+  static std::string show(const Value& r) {
+    if (const Value* v = member(r, "value")) return serialize(*v, v->IsObject() || v->IsArray());
+    std::string type = str(r, {"type"});
+    if (type == "undefined") return "undefined";
+    if (auto u = str(r, {"unserializableValue"}); !u.empty()) return u;
+    return str(r, {"description"}, type);
+  }
+
+  static void throwIfException(const Document& d) {
+    if (const Value* ex = member(d, "exceptionDetails")) {
+      throw Error(str(*ex, {"exception", "description"}, str(*ex, {"text"}, "exception")));
+    }
+  }
+
+  // In the page's main frame, as the DevTools console runs it: top-level await, user activation
+  static Document evaluate(WebView* w, const std::string& expression, bool byValue = true, int timeoutMs = TIMEOUT_MS) {
+    auto d = cdp(w, "Runtime.evaluate",
+                 std::format(R"({{"expression":{},"awaitPromise":true,"returnByValue":{},"userGesture":true,"replMode":true}})",
+                             quote(expression), byValue),
+                 timeoutMs);
+    throwIfException(d);
+    return d;
+  }
+
+  // `fn` called with the element as its first argument; `args`, JSON CallArguments, after it
+  static Document callOn(WebView* w, int backend, const std::string& fn, const std::string& args = "", bool byValue = true) {
+    auto node = cdp(w, "DOM.resolveNode", std::format(R"({{"backendNodeId":{}}})", backend));
+    std::string objectId = str(node, {"object", "objectId"});
+    if (objectId.empty()) throw Error("the element is gone - take a snapshot again");
+    auto d = cdp(w, "Runtime.callFunctionOn",
+                 std::format(R"({{"objectId":{},"functionDeclaration":{},"arguments":[{{"objectId":{}}}{}],"returnByValue":{},"awaitPromise":true,"userGesture":true}})",
+                             quote(objectId), quote(fn), quote(objectId), args.empty() ? "" : "," + args, byValue));
+    throwIfException(d);
+    return d;
+  }
+
+  ////////////////////////////////////////////////////////////////////////////////////////////////////////////////////
+  // Elements: a uid from the last snapshot, a CSS selector, or a point "x,y" in CSS px of the viewport
+
+  struct Point {
+    double x, y;
+  };
+
+  static std::optional<Point> parsePoint(const std::string& s) {
+    auto comma = s.find(',');
+    if (comma == std::string::npos) return std::nullopt;
+    try {
+      size_t a = 0, b = 0;
+      std::string xs = s.substr(0, comma), ys = s.substr(comma + 1);
+      double x = std::stod(xs, &a), y = std::stod(ys, &b);
+      if (a == xs.size() && b == ys.size()) return Point{x, y};
+    } catch (...) {
+    }
+    return std::nullopt;
+  }
+
+  static int backendOf(WebView* w, const std::string& target) {
+    if (isInteger(target)) {
+      auto& uids = dt(w).uids;
+      auto it = uids.find(std::stoi(target));
+      if (it == uids.end() || !it->second) throw Error(std::format("no element has uid {} - take a snapshot", target));
+      return it->second;
+    }
+    // a selector, in the page or in a same-origin frame in it
+    auto d = evaluate(w,
+                      "(() => { const sel = " + quote(target) + ";"
+                      " const find = doc => { const el = doc.querySelector(sel); if (el) return el;"
+                      "   for (const f of doc.querySelectorAll('iframe, frame')) {"
+                      "     try { const r = f.contentDocument && find(f.contentDocument); if (r) return r; } catch {} }"
+                      "   return null; };"
+                      " return find(document); })()",
+                      false);
+    std::string objectId = str(d, {"result", "objectId"});
+    if (objectId.empty()) throw Error("no element matches " + target);
+    auto node = cdp(w, "DOM.describeNode", std::format(R"({{"objectId":{}}})", quote(objectId)));
+    return static_cast<int>(num(node, {"node", "backendNodeId"}));
+  }
+
+  // The offset from the main frame's viewport of the frame a node is in: what a box measured in the
+  // page needs (DOM.getContentQuads already reports one in the main frame's viewport)
+  static Point frameOffset(WebView* w, int backend) {
+    Point offset{0, 0};
+    // the <iframe>s the element is in, innermost first, as boxes in their own frames
+    auto d = callOn(w, backend,
+                    "el => { const boxes = []; let win = el.ownerDocument.defaultView;"
+                    "  while (win && win.frameElement) {"
+                    "    const f = win.frameElement, r = f.getBoundingClientRect(), s = getComputedStyle(f);"
+                    "    boxes.push([r.left + f.clientLeft + parseFloat(s.paddingLeft), r.top + f.clientTop + parseFloat(s.paddingTop)]);"
+                    "    win = f.ownerDocument.defaultView; }"
+                    "  return boxes; }");
+    const Value& boxes = path(d, {"result", "value"});
+    if (boxes.IsArray()) {
+      for (auto& b : boxes.GetArray()) {
+        if (b.IsArray() && b.Size() == 2 && b[0].IsNumber() && b[1].IsNumber()) {
+          offset.x += b[0].GetDouble();
+          offset.y += b[1].GetDouble();
+        }
+      }
+    }
+    return offset;
+  }
+
+  struct Box {
+    double left, top, right, bottom;
+  };
+
+  // Scrolled into view; in CSS px of the main frame's viewport
+  static Box boxOf(WebView* w, int backend, const std::string& target) {
+    try {
+      cdp(w, "DOM.scrollIntoViewIfNeeded", std::format(R"({{"backendNodeId":{}}})", backend));
+    } catch (const Error&) {
+    }
+    Document d;
+    try {
+      d = cdp(w, "DOM.getContentQuads", std::format(R"({{"backendNodeId":{}}})", backend));
+    } catch (const Error&) {
+      // a text node - a snapshot's StaticText - has no quads of its own: its range's box, from the
+      // page, in its frame
+      auto r = callOn(w, backend,
+                      "n => { const el = n.nodeType === 1 ? n : n.parentElement; el?.scrollIntoView({block: 'nearest'});"
+                      "  const range = n.ownerDocument.createRange(); range.selectNodeContents(n);"
+                      "  const b = n.nodeType === 1 ? n.getBoundingClientRect() : range.getBoundingClientRect();"
+                      "  return [b.left, b.top, b.right, b.bottom]; }");
+      const Value& b = path(r, {"result", "value"});
+      if (!b.IsArray() || b.Size() != 4 || !b[0].IsNumber() || !b[1].IsNumber() || !b[2].IsNumber() || !b[3].IsNumber() ||
+          b[2].GetDouble() <= b[0].GetDouble()) {
+        throw Error(target + " is not rendered");
+      }
+      Point offset = frameOffset(w, backend);
+      return {b[0].GetDouble() + offset.x, b[1].GetDouble() + offset.y, b[2].GetDouble() + offset.x, b[3].GetDouble() + offset.y};
+    }
+    const Value& quads = path(d, {"quads"});
+    if (!quads.IsArray() || quads.Empty() || !quads[0].IsArray() || quads[0].Size() < 8) {
+      throw Error(target + " is not rendered");
+    }
+    Box box{1e9, 1e9, -1e9, -1e9};
+    for (rapidjson::SizeType i = 0; i < 8; i += 2) {
+      if (!quads[0][i].IsNumber() || !quads[0][i + 1].IsNumber()) throw Error(target + ": unreadable box");
+      double x = quads[0][i].GetDouble(), y = quads[0][i + 1].GetDouble();
+      box = {std::min(box.left, x), std::min(box.top, y), std::max(box.right, x), std::max(box.bottom, y)};
+    }
+    return box;
+  }
+
+  static Point pointOf(WebView* w, const std::string& target) {
+    if (auto p = parsePoint(target)) return *p;
+    Box b = boxOf(w, backendOf(w, target), target);
+    return {(b.left + b.right) / 2, (b.top + b.bottom) / 2};
+  }
+
+  ////////////////////////////////////////////////////////////////////////////////////////////////////////////////////
+  // Input: through DevTools by default - hit-tested in the page, so it reaches an unbounded popup also
+  // past the window's edge (Edge 156) - or, with --native, real input at the point on screen
+
+  static void mouse(WebView* w, const char* type, Point p, const char* button = "none", int clicks = 0, double dx = 0, double dy = 0) {
+    const std::string_view t = type, b = button;
+    const int buttons = t != "mouseReleased" && b != "none" ? (b == "right" ? 2 : 1) : 0;
+    cdp(w, "Input.dispatchMouseEvent",
+        std::format(R"({{"type":"{}","x":{},"y":{},"button":"{}","buttons":{},"clickCount":{}{}}})", type, p.x, p.y,
+                    button, buttons, clicks, t == "mouseWheel" ? std::format(R"(,"deltaX":{},"deltaY":{})", dx, dy) : ""));
+  }
+
+  static POINT screenOf(WebView* w, Point p) {
+    HWND h = w->hWnd;
+    POINT origin{0, 0};
+    ClientToScreen(h, &origin);
+    const double k = GetDpiForWindow(h) / 96.0;
+    return {origin.x + static_cast<LONG>(std::lround(p.x * k)), origin.y + static_cast<LONG>(std::lround(p.y * k))};
+  }
+
+  static void foreground(HWND h) {
+    if (GetForegroundWindow() == h) return;
+    // a process may take the foreground only after input; a tap of Alt counts
+    INPUT alt[2]{};
+    alt[0].type = alt[1].type = INPUT_KEYBOARD;
+    alt[0].ki.wVk = alt[1].ki.wVk = VK_MENU;
+    alt[1].ki.dwFlags = KEYEVENTF_KEYUP;
+    SendInput(2, alt, sizeof(INPUT));
+    SetForegroundWindow(h);
+    std::this_thread::sleep_for(milliseconds(100));
+  }
+
+  static void native(WebView* w, Point p, DWORD flags = 0, int data = 0) {
+    foreground(w->hWnd);
+    POINT s = screenOf(w, p);
+    SetCursorPos(s.x, s.y);
+    std::this_thread::sleep_for(milliseconds(30));
+    if (flags) {
+      INPUT in{};
+      in.type = INPUT_MOUSE;
+      in.mi.dwFlags = flags;
+      in.mi.mouseData = static_cast<DWORD>(data);
+      SendInput(1, &in, sizeof(INPUT));
+      std::this_thread::sleep_for(milliseconds(30));
+    }
+  }
+
+  struct Key {
+    std::string key, code, text;
+    int vk;
+  };
+
+  static Key keyOf(const std::string& name) {
+    static const std::map<std::string, Key> named = [] {
+      std::map<std::string, Key> m = {
+          {"enter", {"Enter", "Enter", "\r", VK_RETURN}},
+          {"tab", {"Tab", "Tab", "", VK_TAB}},
+          {"escape", {"Escape", "Escape", "", VK_ESCAPE}},
+          {"esc", {"Escape", "Escape", "", VK_ESCAPE}},
+          {"backspace", {"Backspace", "Backspace", "", VK_BACK}},
+          {"delete", {"Delete", "Delete", "", VK_DELETE}},
+          {"space", {" ", "Space", " ", VK_SPACE}},
+          {"insert", {"Insert", "Insert", "", VK_INSERT}},
+          {"arrowup", {"ArrowUp", "ArrowUp", "", VK_UP}},
+          {"arrowdown", {"ArrowDown", "ArrowDown", "", VK_DOWN}},
+          {"arrowleft", {"ArrowLeft", "ArrowLeft", "", VK_LEFT}},
+          {"arrowright", {"ArrowRight", "ArrowRight", "", VK_RIGHT}},
+          {"home", {"Home", "Home", "", VK_HOME}},
+          {"end", {"End", "End", "", VK_END}},
+          {"pageup", {"PageUp", "PageUp", "", VK_PRIOR}},
+          {"pagedown", {"PageDown", "PageDown", "", VK_NEXT}},
+          {"shift", {"Shift", "ShiftLeft", "", VK_SHIFT}},
+          {"control", {"Control", "ControlLeft", "", VK_CONTROL}},
+          {"ctrl", {"Control", "ControlLeft", "", VK_CONTROL}},
+          {"alt", {"Alt", "AltLeft", "", VK_MENU}},
+          {"meta", {"Meta", "MetaLeft", "", VK_LWIN}},
+      };
+      for (int i = 1; i <= 12; i++) m[std::format("f{}", i)] = {std::format("F{}", i), std::format("F{}", i), "", VK_F1 + i - 1};
+      return m;
+    }();
+    if (name.size() > 1) {
+      std::string lower = name;
+      std::transform(lower.begin(), lower.end(), lower.begin(), [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+      if (auto it = named.find(lower); it != named.end()) return it->second;
+    }
+    if (name.size() == 1) {
+      const unsigned char c = name[0];
+      const char upper = static_cast<char>(std::toupper(c));
+      std::string code = std::isalpha(c) ? std::string("Key") + upper : std::isdigit(c) ? "Digit" + name : "";
+      int vk = std::isalnum(c) ? upper : (VkKeyScanA(static_cast<char>(c)) & 0xff);
+      return {name, code, name, vk};
+    }
+    // one character beyond ASCII
+    if (wide(name).size() == 1) return {name, "", name, 0};
+    throw Error("unknown key " + name);
+  }
+
+  static int modifierBit(const Key& k) {
+    return k.key == "Alt" ? 1 : k.key == "Control" ? 2 : k.key == "Meta" ? 4 : k.key == "Shift" ? 8 : 0;
+  }
+
+  static void keyEvent(WebView* w, const char* type, const Key& k, int modifiers, const std::string& text) {
+    std::string extra = text.empty() ? "" : std::format(R"(,"text":{},"unmodifiedText":{})", quote(text), quote(text));
+    cdp(w, "Input.dispatchKeyEvent",
+        std::format(R"({{"type":"{}","key":{},"code":{},"windowsVirtualKeyCode":{},"nativeVirtualKeyCode":{},"modifiers":{}{}}})",
+                    type, quote(k.key), quote(k.code), k.vk, k.vk, modifiers, extra));
+  }
+
+  // "Enter", "a", "Control+A", "Shift+Tab", "Control+Shift+ArrowLeft", "Control++"
+  static void press(WebView* w, const std::string& combo) {
+    Words parts;
+    size_t start = 0;
+    for (size_t i = 0; i < combo.size(); i++) {
+      if (combo[i] == '+' && i > start) {
+        parts.push_back(combo.substr(start, i - start));
+        start = i + 1;
+      }
+    }
+    parts.push_back(combo.substr(start));
+    int modifiers = 0;
+    std::vector<Key> held;
+    for (size_t i = 0; i + 1 < parts.size(); i++) {
+      Key k = keyOf(parts[i]);
+      const int bit = modifierBit(k);
+      if (!bit) throw Error(parts[i] + " is not a modifier");
+      modifiers |= bit;
+      keyEvent(w, "rawKeyDown", k, modifiers, "");
+      held.push_back(k);
+    }
+    Key k = keyOf(parts.back());
+    if ((modifiers & 8) && k.key.size() == 1) {
+      k.key = k.text = std::string(1, static_cast<char>(std::toupper(static_cast<unsigned char>(k.key[0]))));
+    }
+    // with Control, Alt or Meta held a key types nothing: it is a shortcut
+    const std::string text = (modifiers & 7) ? "" : k.text;
+    keyEvent(w, text.empty() ? "rawKeyDown" : "keyDown", k, modifiers, text);
+    keyEvent(w, "keyUp", k, modifiers, "");
+    for (auto it = held.rbegin(); it != held.rend(); ++it) {
+      modifiers &= ~modifierBit(*it);
+      keyEvent(w, "keyUp", *it, modifiers, "");
+    }
+  }
+
+  ////////////////////////////////////////////////////////////////////////////////////////////////////////////////////
+  // Snapshot: the accessibility tree, each node shown with a uid that the input commands take
+
+  struct AxNode {
+    std::string role, name;
+    std::vector<std::string> props, kids;
+    int backend = 0;
+    bool ignored = false;
+  };
+
+  struct AxTree {
+    std::string root;
+    std::unordered_map<std::string, AxNode> nodes;
+  };
+
+  static AxTree axTree(WebView* w, const std::string& frameId) {
+    auto d = cdp(w, "Accessibility.getFullAXTree", frameId.empty() ? "{}" : std::format(R"({{"frameId":{}}})", quote(frameId)), 30000);
+    AxTree t;
+    const Value& nodes = path(d, {"nodes"});
+    if (!nodes.IsArray()) return t;
+    static const std::set<std::string> flags = {"focused", "disabled", "expanded", "selected", "required",
+                                                "readonly", "modal", "multiselectable", "busy"};
+    for (auto& n : nodes.GetArray()) {
+      AxNode a;
+      std::string id = str(n, {"nodeId"});
+      a.ignored = flag(n, {"ignored"});
+      a.role = str(n, {"role", "value"});
+      a.name = str(n, {"name", "value"});
+      a.backend = static_cast<int>(num(n, {"backendDOMNodeId"}));
+      const Value& value = path(n, {"value", "value"});
+      if (value.IsString() && value.GetStringLength()) a.props.push_back("value=" + quote(value.GetString()));
+      else if (value.IsNumber()) a.props.push_back("value=" + fmt(value.GetDouble()));
+      if (const Value* props = member(n, "properties"); props && props->IsArray()) {
+        for (auto& p : props->GetArray()) {
+          const std::string name = str(p, {"name"});
+          const Value& v = path(p, {"value", "value"});
+          if (flags.contains(name)) {
+            if (v.IsBool() && v.GetBool()) a.props.push_back(name);
+            else if (name == "expanded" && v.IsBool()) a.props.push_back("collapsed");
+          } else if (name == "checked" || name == "pressed") {
+            std::string s = v.IsString() ? v.GetString() : v.IsBool() ? (v.GetBool() ? "true" : "false") : "";
+            if (s == "true") a.props.push_back(name);
+            else if (s == "mixed") a.props.push_back(name + "=mixed");
+          } else if (name == "level" && v.IsNumber()) {
+            a.props.push_back("level=" + fmt(v.GetDouble()));
+          } else if (name == "hasPopup" && v.IsString() && std::string_view(v.GetString()) != "false") {
+            a.props.push_back(std::string("haspopup=") + v.GetString());
+          } else if (name == "invalid" && v.IsString() && std::string_view(v.GetString()) != "false") {
+            a.props.push_back("invalid");
+          }
+        }
+      }
+      if (const Value* kids = member(n, "childIds"); kids && kids->IsArray()) {
+        for (auto& k : kids->GetArray()) {
+          if (k.IsString()) a.kids.emplace_back(k.GetString());
+        }
+      }
+      if (t.root.empty() && !member(n, "parentId")) t.root = id;
+      t.nodes.emplace(std::move(id), std::move(a));
+    }
+    return t;
+  }
+
+  struct Snapshot {
+    std::vector<AxTree> trees;
+    std::unordered_map<int, size_t> frames;  // the backend id of an <iframe> -> the tree of its document
+    std::unordered_map<int, int> uids;
+    std::string out;
+    int count = 0;
+  };
+
+  static void print(Snapshot& s, const AxTree& t, const std::string& id, int depth, const std::string& parentName) {
+    auto it = t.nodes.find(id);
+    if (it == t.nodes.end()) return;
+    const AxNode& n = it->second;
+    if (n.role == "InlineTextBox") return;
+    static const std::set<std::string> plain = {"generic", "none", "presentation", "LineBreak", "GenericContainer"};
+    const bool show = !n.ignored && !(plain.contains(n.role) && n.name.empty()) &&
+                      !(n.role == "StaticText" && (n.name == parentName || n.name.empty()));
+    if (show) {
+      const int uid = ++s.count;
+      s.uids[uid] = n.backend;
+      const std::string name = n.name.size() > 300 ? n.name.substr(0, 300) + "..." : n.name;
+      s.out += std::string(depth * 2, ' ') + std::format("[{}] {}", uid, n.role);
+      if (!name.empty()) s.out += " " + quote(name);
+      for (auto& p : n.props) s.out += " " + p;
+      s.out += "\n";
+    }
+    for (auto& kid : n.kids) print(s, t, kid, show ? depth + 1 : depth, show ? n.name : parentName);
+    if (auto f = s.frames.find(n.backend); n.backend && f != s.frames.end()) {
+      const AxTree& frame = s.trees[f->second];
+      print(s, frame, frame.root, show ? depth + 1 : depth, "");
+    }
+  }
+
+  static void childFrames(const Value& tree, std::vector<std::string>& ids) {
+    if (const Value* kids = member(tree, "childFrames"); kids && kids->IsArray()) {
+      for (auto& kid : kids->GetArray()) {
+        ids.push_back(str(kid, {"frame", "id"}));
+        childFrames(kid, ids);
+      }
+    }
+  }
+
+  static std::string snapshot(WebView* w) {
+    Snapshot s;
+    s.trees.push_back(axTree(w, ""));
+    std::vector<std::string> frames;
+    childFrames(path(cdp(w, "Page.getFrameTree"), {"frameTree"}), frames);
+    for (auto& id : frames) {
+      try {
+        auto owner = cdp(w, "DOM.getFrameOwner", std::format(R"({{"frameId":{}}})", quote(id)));
+        s.trees.push_back(axTree(w, id));
+        s.frames[static_cast<int>(num(owner, {"backendNodeId"}))] = s.trees.size() - 1;
+      } catch (const Error&) {
+        // a cross-origin frame, in a process of its own
+      }
+    }
+    print(s, s.trees[0], s.trees[0].root, 0, "");
+    dt(w).uids = std::move(s.uids);
+    return s.out.empty() ? "(empty)" : s.out;
+  }
+
+  ////////////////////////////////////////////////////////////////////////////////////////////////////////////////////
+  // Screenshots
+
+  static std::string shotPath(const Args& a) {
+    namespace fs = std::filesystem;
+    fs::path p = a.words.empty() ? fs::temp_directory_path() / std::format(L"vista-{}-{}.png", pipeName, ++screenshots)
+                                 : fs::path(wide(a.words[0]));
+    return utf8(fs::absolute(p).wstring());
+  }
+
+  static std::string writeShot(const std::string& file, const std::string& base64) {
+    DWORD n = 0;
+    if (!CryptStringToBinaryA(base64.data(), static_cast<DWORD>(base64.size()), CRYPT_STRING_BASE64, nullptr, &n, nullptr, nullptr)) {
+      throw Error("unreadable screenshot");
+    }
+    std::vector<BYTE> png(n);
+    CryptStringToBinaryA(base64.data(), static_cast<DWORD>(base64.size()), CRYPT_STRING_BASE64, png.data(), &n, nullptr, nullptr);
+    FILE* f = _wfopen(wide(file).c_str(), L"wb");
+    if (!f) throw Error("cannot write " + file);
+    fwrite(png.data(), 1, png.size(), f);
+    fclose(f);
+    auto be = [&](size_t i) { return png.size() > i + 3 ? (png[i] << 24 | png[i + 1] << 16 | png[i + 2] << 8 | png[i + 3]) : 0; };
+    return std::format("{} {}x{}", file, be(16), be(20));
+  }
+
+  // From the screen, so with what DevTools can't see: an unbounded popup's own window
+  static std::string screenShot(WebView* w, const std::string& file) {
+    HWND h = w->hWnd;
+    foreground(h);
+    RECT r{};
+    GetClientRect(h, &r);
+    MapWindowPoints(h, nullptr, reinterpret_cast<POINT*>(&r), 2);
+    struct Owned {
+      HWND owner;
+      RECT* r;
+    } owned{h, &r};
+    EnumWindows(
+        [](HWND win, LPARAM l) -> BOOL {
+          auto* o = reinterpret_cast<Owned*>(l);
+          RECT wr;
+          if (GetWindow(win, GW_OWNER) == o->owner && IsWindowVisible(win) && GetWindowRect(win, &wr) &&
+              wr.right - wr.left > 4 && wr.bottom - wr.top > 4) {
+            UnionRect(o->r, o->r, &wr);
+          }
+          return TRUE;
+        },
+        reinterpret_cast<LPARAM>(&owned));
+    std::this_thread::sleep_for(milliseconds(100));
+    const int width = r.right - r.left, height = r.bottom - r.top;
+    HDC screen = GetDC(nullptr);
+    HDC mem = CreateCompatibleDC(screen);
+    BITMAPINFO bi{};
+    bi.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
+    bi.bmiHeader.biWidth = width;
+    bi.bmiHeader.biHeight = -height;
+    bi.bmiHeader.biPlanes = 1;
+    bi.bmiHeader.biBitCount = 32;
+    bi.bmiHeader.biCompression = BI_RGB;
+    void* bits = nullptr;
+    HBITMAP bmp = CreateDIBSection(screen, &bi, DIB_RGB_COLORS, &bits, nullptr, 0);
+    HGDIOBJ old = SelectObject(mem, bmp);
+    BitBlt(mem, 0, 0, width, height, screen, r.left, r.top, SRCCOPY | CAPTUREBLT);
+    SelectObject(mem, old);
+    DeleteDC(mem);
+    ReleaseDC(nullptr, screen);
+
+    HRESULT hr;
+    {
+      wil::com_ptr<IWICImagingFactory> factory;
+      wil::com_ptr<IWICStream> stream;
+      wil::com_ptr<IWICBitmapEncoder> encoder;
+      wil::com_ptr<IWICBitmapFrameEncode> frame;
+      wil::com_ptr<IWICBitmap> bitmap;
+      hr = CoCreateInstance(CLSID_WICImagingFactory, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&factory));
+      // WriteSource converts to whatever format the encoder settles on
+      if (SUCCEEDED(hr)) {
+        hr = factory->CreateBitmapFromMemory(width, height, GUID_WICPixelFormat32bppBGR, width * 4, width * height * 4,
+                                             static_cast<BYTE*>(bits), &bitmap);
+      }
+      if (SUCCEEDED(hr)) hr = factory->CreateStream(&stream);
+      if (SUCCEEDED(hr)) hr = stream->InitializeFromFilename(wide(file).c_str(), GENERIC_WRITE);
+      if (SUCCEEDED(hr)) hr = factory->CreateEncoder(GUID_ContainerFormatPng, nullptr, &encoder);
+      if (SUCCEEDED(hr)) hr = encoder->Initialize(stream.get(), WICBitmapEncoderNoCache);
+      if (SUCCEEDED(hr)) hr = encoder->CreateNewFrame(&frame, nullptr);
+      if (SUCCEEDED(hr)) hr = frame->Initialize(nullptr);
+      if (SUCCEEDED(hr)) hr = frame->WriteSource(bitmap.get(), nullptr);
+      if (SUCCEEDED(hr)) hr = frame->Commit();
+      if (SUCCEEDED(hr)) hr = encoder->Commit();
+    }
+    DeleteObject(bmp);
+    if (FAILED(hr)) throw Error(std::format("cannot write {}: {:#x}", file, static_cast<unsigned>(hr)));
+    return std::format("{} {}x{} (screen px, at {},{})", file, width, height, r.left, r.top);
+  }
+
+  ////////////////////////////////////////////////////////////////////////////////////////////////////////////////////
+  // Commands
+
+  // The page's size, in CSS px
+  static void resize(WebView* w, int width, int height) {
+    HWND h = w->hWnd;
+    RECT outer{}, client{};
+    GetWindowRect(h, &outer);
+    GetClientRect(h, &client);
+    const double k = GetDpiForWindow(h) / 96.0;
+    SetWindowPos(h, nullptr, 0, 0, std::lround(width * k) + (outer.right - outer.left) - client.right,
+                 std::lround(height * k) + (outer.bottom - outer.top) - client.bottom, SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE);
+  }
+
+  static void awaitNavigation(WebView* w, int before, int timeoutMs) {
+    DevTools& d = dt(w);
+    const auto until = steady_clock::now() + milliseconds(timeoutMs);
+    while (d.navigations == before) {
+      if (w->closed) throw Error(std::format("window {} closed", w->id));
+      if (steady_clock::now() > until) throw Error("the page did not load in time");
+      std::this_thread::sleep_for(milliseconds(20));
+    }
+  }
+
+  static std::string loaded(WebView* w) {
+    std::string url = onUi(w, [w] {
+      wil::unique_cotaskmem_string source;
+      w->view->get_Source(&source);
+      return utf8(source.get());
+    });
+    std::lock_guard lock(dt(w).mutex);
+    return std::format("{}: {}", dt(w).lastNavigation, url);
+  }
+
+  static std::string windows() {
+    std::string out;
+    try {
+      target(0);  // the default one, marked
+    } catch (const Error&) {
+    }
+    for (auto* w : WebView::windows()) {
+      if (w->closed) continue;
+      std::string title = "(starting)", url;
+      try {
+        std::tie(title, url) = onUi(w, [w] {
+          if (!w->view) throw Error("closed");
+          wil::unique_cotaskmem_string t, u;
+          w->view->get_DocumentTitle(&t);
+          w->view->get_Source(&u);
+          return std::pair{utf8(t.get()), utf8(u.get())};
+        }, 1000);
+      } catch (const Error&) {
+      }
+      std::string size;
+      if (HWND h = w->hWnd) {
+        RECT r{};
+        GetClientRect(h, &r);
+        const double k = GetDpiForWindow(h) / 96.0;
+        size = std::format("{}x{}{}", std::lround(r.right / k), std::lround(r.bottom / k), IsWindowVisible(h) ? "" : " hidden");
+      }
+      out += std::format("{} {}  {}  {}  {}\n", w->id == current ? '*' : ' ', w->id, quote(title), url, size);
+    }
+    return out.empty() ? "no window is open" : out;
+  }
+
+  static std::string console(WebView* w, const Args& a) {
+    DevTools& d = dt(w);
+    std::lock_guard lock(d.mutex);
+    std::string out;
+    for (auto& line : d.console) out += line + "\n";
+    if (a.has("clear")) d.console.clear();
+    return out.empty() ? "(no messages)" : out;
+  }
+
+  static std::string network(WebView* w, const Args& a) {
+    DevTools& d = dt(w);
+    std::lock_guard lock(d.mutex);
+    const std::string filter = a.get("filter");
+    std::string out;
+    for (auto& [n, r] : d.network) {
+      if (!filter.empty() && r.url.find(filter) == std::string::npos) continue;
+      std::string status = !r.error.empty() ? r.error : r.status ? std::to_string(r.status) : r.done ? "-" : "pending";
+      std::string size = r.size >= 0 ? std::format("{:.1f}kB", r.size / 1024) : "";
+      out += std::format("#{} {} {} {} {} {} {}\n", n, r.method, status, r.type, r.mime, size, r.url);
+    }
+    if (a.has("clear")) d.network.clear();
+    return out.empty() ? "(no requests)" : out;
+  }
+
+  static std::string request(WebView* w, const Args& a) {
+    if (a.words.empty()) throw Error("usage: request <#n>");
+    const std::string n = a.words[0].starts_with("#") ? a.words[0].substr(1) : a.words[0];
+    const int wanted = integer(n, "request");
+    Request r;
+    {
+      DevTools& d = dt(w);
+      std::lock_guard lock(d.mutex);
+      auto it = std::find_if(d.network.begin(), d.network.end(), [&](auto& e) { return e.first == wanted; });
+      if (it == d.network.end()) throw Error(std::format("no request #{}", wanted));
+      r = it->second;
+    }
+    std::string out = std::format("{} {}\nstatus: {}\ntype: {} {}\n", r.method, r.url,
+                                  r.error.empty() ? std::to_string(r.status) : r.error, r.type, r.mime);
+    try {
+      auto body = cdp(w, "Network.getResponseBody", std::format(R"({{"requestId":{}}})", quote(r.id)));
+      const std::string text = str(body, {"body"});
+      if (flag(body, {"base64Encoded"})) {
+        out += std::format("body: {} bytes of base64\n", text.size());
+      } else {
+        const size_t max = a.has("full") ? std::string::npos : 4000;
+        out += "\n" + (text.size() > max ? text.substr(0, max) + std::format("\n... {} more bytes (--full)", text.size() - max) : text);
+      }
+    } catch (const Error& e) {
+      out += std::format("body: unavailable ({})\n", e.what());
+    }
+    return out;
+  }
+
+  static std::string run(const Words& words);
+
+  static constexpr const char* HELP = R"(vista REPL - a command goes to the selected window, or to window N with a leading @N
+
+windows                          the windows; * marks the selected one
+select <N>                       commands go to window N from now on
+open [url] [--width W --height H]  a new window, selected once its page has loaded
+close                            closes the window, without asking the page
+quit                             closes every window
+navigate <url> | back | forward | reload    and waits for the page to load
+
+eval [--on <el>] <code>          script in the page, as the DevTools console runs it (top-level await,
+                                 user activation); prints the result as JSON. With --on, <code> is a
+                                 function, called with the element
+snapshot                         the accessibility tree, with a [uid] per node: what <el> takes
+click <el> [--double] [--right]  hover <el>   scroll <el> <dy> [dx]   drag <el> <el>
+fill <el> <text>                 replaces a field's text, or picks a <select>'s option
+type <text>                      inserts text where the focus is
+press <key> [count]              Enter, Tab, Escape, ArrowDown, a, Control+A, Shift+Tab, ...
+wait [--gone] [--timeout ms] <text>   until the text is in the page (or gone from it)
+screenshot [file] [--full] [--on <el>] [--screen]
+                                 a PNG (by default in %TEMP%); --screen takes the screen's pixels, with
+                                 the unbounded popups DevTools can't see
+console [--clear]                console messages, exceptions and navigations
+network [--filter s] [--clear]   the requests;  request <#n> [--full]  one, with its response body
+resize <width> <height>          the page's size, in CSS px
+cdp <Domain.method> [json]       any DevTools protocol method
+sleep [ms]
+
+<el> is a uid from the last snapshot, a CSS selector (also looked up in same-origin iframes), or x,y in
+CSS px of the viewport. Input goes through DevTools - it reaches an unbounded popup too, even past the
+window's edge. With --native, click, hover, scroll and drag send real mouse input to that point on
+screen instead, bringing the window to the front: for what only the OS sees (activation, hover on
+another window, drag and drop between windows).)";
+};
+
+std::string Repl::W::run(const Words& words) {
+  if (words.empty()) throw Error("no command - try help");
+  size_t i = 0;
+  int id = 0;
+  if (words[0].starts_with("@")) {
+    id = integer(words[0].substr(1), "window");
+    if (++i >= words.size()) throw Error("no command after " + words[0]);
+  }
+  const std::string cmd = words[i];
+  const size_t from = i + 1;
+  // most commands take options anywhere among their words
+  auto args = [&](std::set<std::string> withValue = {}) { return Args(words, from, std::move(withValue)); };
+  // those taking text (script, JSON, a key) only before it, so that "--" in the text stays text
+  auto textArgs = [&](std::set<std::string> withValue = {}) {
+    size_t at = from;
+    Words lead(words.begin(), words.begin() + static_cast<long>(from));
+    while (at < words.size() && words[at].starts_with("--") && words[at].size() > 2) {
+      lead.push_back(words[at]);
+      if (withValue.contains(words[at].substr(2)) && at + 1 < words.size()) lead.push_back(words[++at]);
+      at++;
+    }
+    Args a(lead, from, std::move(withValue));
+    a.words.assign(words.begin() + static_cast<long>(at), words.end());
+    return a;
+  };
+
+  if (cmd == "help") return HELP;
+  if (cmd == "windows" || cmd == "ls") return windows();
+  if (cmd == "quit") {
+    WebView::quitAll();
+    return "closing every window";
+  }
+  if (cmd == "sleep") {
+    auto a = args();
+    std::this_thread::sleep_for(milliseconds(a.words.empty() ? 1000 : integer(a.words[0], "ms")));
+    return "ok";
+  }
+  if (cmd == "select") {
+    auto a = args();
+    if (a.words.empty()) throw Error("usage: select <window>");
+    current = target(integer(a.words[0], "window"))->id;
+    return windows();
+  }
+  if (cmd == "open") {
+    auto a = args({"width", "height"});
+    WebView* opener = nullptr;
+    try {
+      opener = target(id);
+    } catch (const Error&) {
+    }
+    const std::string url = a.words.empty() ? "about:blank" : a.words[0];
+    // Options take the window's size in physical px; roughly, until resized once it exists
+    const double k = (opener && opener->hWnd ? GetDpiForWindow(opener->hWnd) : GetDpiForSystem()) / 96.0;
+    const int width = a.number("width", 900), height = a.number("height", 700);
+    auto window = std::make_unique<WebView>(Options{
+        .width = static_cast<int>(std::lround(width * k)),
+        .height = static_cast<int>(std::lround(height * k)),
+        .webRoot = opener ? opener->opts.webRoot : L"web",
+    });
+    WebView* w = window.get();
+    w->navigateTo(wide(url));
+    WebView::adopt(std::move(window));
+    current = w->id;
+    awaitNavigation(w, 0, 30000);
+    resize(w, width, height);
+    return std::format("window {} - {}", w->id, loaded(w));
+  }
+
+  WebView* w = target(id);
+
+  if (cmd == "close") {
+    w->forceClose = true;
+    if (HWND h = w->hWnd) PostMessageW(h, WM_CLOSE, 0, 0);
+    return std::format("closing window {}", w->id);
+  }
+  if (cmd == "navigate" || cmd == "goto") {
+    auto a = args({"timeout"});
+    if (a.words.empty()) throw Error("usage: navigate <url>");
+    const int before = dt(w).navigations;
+    const std::wstring url = wide(a.words[0]);
+    onUi(w, [w, url] { w->view->Navigate(url.c_str()); });
+    awaitNavigation(w, before, a.number("timeout", 30000));
+    return loaded(w);
+  }
+  if (cmd == "back" || cmd == "forward" || cmd == "reload") {
+    auto a = args({"timeout"});
+    const int before = dt(w).navigations;
+    onUi(w, [w, cmd] {
+      if (cmd == "back") w->view->GoBack();
+      else if (cmd == "forward") w->view->GoForward();
+      else w->view->Reload();
+    });
+    awaitNavigation(w, before, a.number("timeout", 30000));
+    return loaded(w);
+  }
+  if (cmd == "eval" || cmd == "js") {
+    auto a = textArgs({"on", "timeout"});
+    const std::string code = join(a.words, 0);
+    if (code.empty()) throw Error("usage: eval [--on <element>] <code>");
+    if (a.has("on")) return show(path(callOn(w, backendOf(w, a.get("on")), code), {"result"}));
+    return show(path(evaluate(w, code, true, a.number("timeout", TIMEOUT_MS)), {"result"}));
+  }
+  if (cmd == "snapshot" || cmd == "snap") return snapshot(w);
+  if (cmd == "click") {
+    auto a = args();
+    if (a.words.empty()) throw Error("usage: click <element> [--double] [--right] [--native]");
+    const Point p = pointOf(w, a.words[0]);
+    const bool right = a.has("right");
+    const int clicks = a.has("double") ? 2 : 1;
+    if (a.has("native")) {
+      native(w, p);
+      for (int c = 0; c < clicks; c++) {
+        native(w, p, right ? MOUSEEVENTF_RIGHTDOWN : MOUSEEVENTF_LEFTDOWN);
+        native(w, p, right ? MOUSEEVENTF_RIGHTUP : MOUSEEVENTF_LEFTUP);
+      }
+    } else {
+      const char* button = right ? "right" : "left";
+      mouse(w, "mouseMoved", p);
+      for (int c = 1; c <= clicks; c++) {
+        mouse(w, "mousePressed", p, button, c);
+        mouse(w, "mouseReleased", p, button, c);
+      }
+    }
+    return std::format("clicked at {},{}", fmt(p.x), fmt(p.y));
+  }
+  if (cmd == "hover") {
+    auto a = args();
+    if (a.words.empty()) throw Error("usage: hover <element> [--native]");
+    const Point p = pointOf(w, a.words[0]);
+    if (a.has("native")) native(w, p);
+    else mouse(w, "mouseMoved", p);
+    return std::format("hovering at {},{}", fmt(p.x), fmt(p.y));
+  }
+  if (cmd == "scroll") {
+    auto a = args();
+    if (a.words.size() < 2) throw Error("usage: scroll <element> <dy> [dx] [--native]");
+    const Point p = pointOf(w, a.words[0]);
+    double dy = 0, dx = 0;
+    try {
+      dy = std::stod(a.words[1]);
+      dx = a.words.size() > 2 ? std::stod(a.words[2]) : 0;
+    } catch (...) {
+      throw Error("usage: scroll <element> <dy> [dx]   (CSS px, down is positive)");
+    }
+    if (a.has("native")) {
+      // a notch is 120 and scrolls about 100 CSS px; a wheel turned down is negative
+      native(w, p, MOUSEEVENTF_WHEEL, static_cast<int>(-dy * 120 / 100));
+    } else {
+      mouse(w, "mouseWheel", p, "none", 0, dx, dy);
+    }
+    return std::format("scrolled at {},{}", fmt(p.x), fmt(p.y));
+  }
+  if (cmd == "drag") {
+    auto a = args();
+    if (a.words.size() < 2) throw Error("usage: drag <from> <to> [--native]");
+    const Point p = pointOf(w, a.words[0]), q = pointOf(w, a.words[1]);
+    constexpr int STEPS = 10;
+    auto step = [&](int s) { return Point{p.x + (q.x - p.x) * s / STEPS, p.y + (q.y - p.y) * s / STEPS}; };
+    if (a.has("native")) {
+      native(w, p);
+      native(w, p, MOUSEEVENTF_LEFTDOWN);
+      for (int s = 1; s <= STEPS; s++) native(w, step(s), MOUSEEVENTF_MOVE);
+      native(w, q, MOUSEEVENTF_LEFTUP);
+    } else {
+      mouse(w, "mouseMoved", p);
+      mouse(w, "mousePressed", p, "left", 1);
+      for (int s = 1; s <= STEPS; s++) mouse(w, "mouseMoved", step(s), "left");
+      mouse(w, "mouseReleased", q, "left", 1);
+    }
+    return std::format("dragged from {},{} to {},{}", fmt(p.x), fmt(p.y), fmt(q.x), fmt(q.y));
+  }
+  if (cmd == "fill") {
+    auto a = textArgs();
+    if (a.words.empty()) throw Error("usage: fill <element> <text>");
+    const std::string text = join(a.words, 1);
+    auto d = callOn(w, backendOf(w, a.words[0]),
+                    "function (el, text) {"
+                    "  if (el.tagName === 'SELECT') {"
+                    "    const o = [...el.options].find(o => o.label === text || o.value === text || o.textContent.trim() === text);"
+                    "    if (!o) throw new Error('no option ' + text);"
+                    "    el.value = o.value;"
+                    "    el.dispatchEvent(new Event('input', {bubbles: true}));"
+                    "    el.dispatchEvent(new Event('change', {bubbles: true}));"
+                    "    return 'selected';"
+                    "  }"
+                    "  el.focus();"
+                    "  if (/^(INPUT|TEXTAREA)$/.test(el.tagName)) el.select();"
+                    "  else if (el.isContentEditable) {"
+                    "    const r = el.ownerDocument.createRange(); r.selectNodeContents(el);"
+                    "    const s = el.ownerDocument.defaultView.getSelection(); s.removeAllRanges(); s.addRange(r);"
+                    "  }"
+                    "  return 'focused';"
+                    "}",
+                    std::format(R"({{"value":{}}})", quote(text)));
+    if (str(d, {"result", "value"}) == "selected") return "selected " + text;
+    if (text.empty()) press(w, "Delete");
+    else cdp(w, "Input.insertText", std::format(R"({{"text":{}}})", quote(text)));
+    return "filled";
+  }
+  if (cmd == "type") {
+    auto a = textArgs();
+    cdp(w, "Input.insertText", std::format(R"({{"text":{}}})", quote(join(a.words, 0))));
+    return "typed";
+  }
+  if (cmd == "press" || cmd == "key") {
+    auto a = args();
+    if (a.words.empty()) throw Error("usage: press <key> [count]   e.g. Enter, Control+A, Shift+Tab");
+    const int count = a.words.size() > 1 ? integer(a.words[1], "count") : 1;
+    for (int c = 0; c < count; c++) press(w, a.words[0]);
+    return "pressed " + a.words[0];
+  }
+  if (cmd == "screenshot" || cmd == "shot") {
+    auto a = args({"on"});
+    const std::string file = shotPath(a);
+    if (a.has("screen")) return screenShot(w, file);
+    std::string params = R"({"format":"png"})";
+    if (a.has("on") || a.has("full")) {
+      auto metrics = cdp(w, "Page.getLayoutMetrics");
+      const double pageX = num(metrics, {"cssVisualViewport", "pageX"}), pageY = num(metrics, {"cssVisualViewport", "pageY"});
+      Box b{0, 0, num(metrics, {"cssContentSize", "width"}), num(metrics, {"cssContentSize", "height"})};
+      if (a.has("on")) {
+        b = boxOf(w, backendOf(w, a.get("on")), a.get("on"));
+        b = {b.left + pageX, b.top + pageY, b.right + pageX, b.bottom + pageY};
+      }
+      params = std::format(R"({{"format":"png","captureBeyondViewport":{},"clip":{{"x":{},"y":{},"width":{},"height":{},"scale":1}}}})",
+                           a.has("full"), b.left, b.top, b.right - b.left, b.bottom - b.top);
+    }
+    auto d = cdp(w, "Page.captureScreenshot", params, 30000);
+    return writeShot(file, str(d, {"data"}));
+  }
+  if (cmd == "console") return console(w, args());
+  if (cmd == "network") return network(w, args({"filter"}));
+  if (cmd == "request") return request(w, args());
+  if (cmd == "wait") {
+    auto a = textArgs({"timeout"});
+    const std::string text = join(a.words, 0);
+    if (text.empty()) throw Error("usage: wait [--gone] [--timeout ms] <text>");
+    const bool gone = a.has("gone");
+    const int timeout = a.number("timeout", 10000);
+    const auto until = steady_clock::now() + milliseconds(timeout);
+    const std::string probe =
+        "(() => { const t = " + quote(text) + ";"
+        " const has = doc => (doc.body?.innerText ?? '').includes(t) ||"
+        "   [...doc.querySelectorAll('iframe, frame')].some(f => { try { return !!f.contentDocument && has(f.contentDocument); } catch { return false; } });"
+        " return has(document); })()";
+    for (;;) {
+      bool found = false;
+      try {
+        found = flag(evaluate(w, probe), {"result", "value"});
+      } catch (const Error&) {
+        // between two pages, there is no context to evaluate in for a moment
+      }
+      if (found != gone) return gone ? "gone" : "found";
+      if (steady_clock::now() > until) {
+        throw Error(std::format("{} {} after {} ms", quote(text), gone ? "is still there" : "not found", timeout));
+      }
+      std::this_thread::sleep_for(milliseconds(100));
+    }
+  }
+  if (cmd == "resize") {
+    auto a = args();
+    if (a.words.size() < 2) throw Error("usage: resize <width> <height>   (CSS px of the page)");
+    resize(w, integer(a.words[0], "width"), integer(a.words[1], "height"));
+    return windows();
+  }
+  if (cmd == "cdp") {
+    auto a = textArgs({"timeout"});
+    if (a.words.empty()) throw Error("usage: cdp <Domain.method> [params as JSON]");
+    const std::string params = a.words.size() > 1 ? join(a.words, 1) : "{}";
+    return serialize(cdp(w, a.words[0], params, a.number("timeout", TIMEOUT_MS)), true);
+  }
+  throw Error("unknown command " + cmd + " - try help");
+}
+
+////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////
+//
+// The pipe
+//
+////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////
+
+namespace {
+
+std::string respond(bool ok, const std::string& text) {
+  rapidjson::StringBuffer buffer;
+  rapidjson::Writer<rapidjson::StringBuffer> writer(buffer);
+  writer.StartObject();
+  writer.Key("ok");
+  writer.Bool(ok);
+  writer.Key("text");
+  writer.String(text.c_str(), static_cast<rapidjson::SizeType>(text.size()));
+  writer.EndObject();
+  return {buffer.GetString(), buffer.GetSize()};
+}
+
+std::string handle(const std::string& message) {
+  Document request;
+  if (request.Parse(message.c_str()).HasParseError() || !request.IsArray()) {
+    return respond(false, "a request is a JSON array of strings");
+  }
+  Words words;
+  for (auto& w : request.GetArray()) {
+    if (!w.IsString()) return respond(false, "a request is a JSON array of strings");
+    words.emplace_back(w.GetString(), w.GetStringLength());
+  }
+  std::lock_guard lock(commandMutex);
+  try {
+    return respond(true, Repl::W::run(words));
+  } catch (const std::exception& e) {
+    return respond(false, e.what());
+  }
+}
+
+void serve(HANDLE pipe) {
+  CoInitializeEx(nullptr, COINIT_MULTITHREADED);
+  for (bool open = true; open;) {
+    std::string message;
+    char buffer[4096];
+    for (;;) {
+      DWORD read = 0;
+      if (ReadFile(pipe, buffer, sizeof buffer, &read, nullptr)) {
+        message.append(buffer, read);
+        break;
+      }
+      if (GetLastError() != ERROR_MORE_DATA) {
+        open = false;
+        break;
+      }
+      message.append(buffer, read);
+    }
+    if (!open) break;
+    const std::string reply = handle(message);
+    DWORD written = 0;
+    open = WriteFile(pipe, reply.data(), static_cast<DWORD>(reply.size()), &written, nullptr);
+  }
+  DisconnectNamedPipe(pipe);
+  CloseHandle(pipe);
+  CoUninitialize();
+}
+
+}  // namespace
+
+void Repl::start(std::wstring name) {
+  bool expected = false;
+  if (!enabled.compare_exchange_strong(expected, true)) return;
+  pipeName = name;
+  std::thread([path = L"\\\\.\\pipe\\vista-" + name] {
+    bool first = true;
+    for (;;) {
+      HANDLE pipe = CreateNamedPipeW(path.c_str(), PIPE_ACCESS_DUPLEX | (first ? FILE_FLAG_FIRST_PIPE_INSTANCE : 0),
+                                     PIPE_TYPE_MESSAGE | PIPE_READMODE_MESSAGE | PIPE_WAIT | PIPE_REJECT_REMOTE_CLIENTS,
+                                     PIPE_UNLIMITED_INSTANCES, 1 << 16, 1 << 16, 0, nullptr);
+      if (pipe == INVALID_HANDLE_VALUE) {
+        logger.error(L"REPL: cannot serve " + path + (first ? L" - is another process serving it?" : L""));
+        return;
+      }
+      if (first) logger.info(L"REPL: serving " + path);
+      first = false;
+      if (!ConnectNamedPipe(pipe, nullptr) && GetLastError() != ERROR_PIPE_CONNECTED) {
+        CloseHandle(pipe);
+        continue;
+      }
+      std::thread(serve, pipe).detach();
+    }
+  }).detach();
+}
+
+void Repl::startFromEnvironment() {
+  static std::once_flag once;
+  std::call_once(once, [] {
+    wchar_t value[128];
+    const DWORD n = GetEnvironmentVariableW(L"VISTA_REPL", value, 128);
+    if (n == 0 && GetLastError() == ERROR_ENVVAR_NOT_FOUND) return;
+    const std::wstring name = n < 128 ? std::wstring(value, n) : L"";
+    start(name.empty() || name == L"1" ? L"vista" : name);
+  });
+}

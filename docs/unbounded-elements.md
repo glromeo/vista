@@ -188,10 +188,10 @@ build/bin/Debug/test_main.exe D:/Workspace/vista/web unbounded.html
 ```
 
 `web/unbounded.html` has a button that opens a 13-item menu taller than the window, and logs support,
-`toggle` events, item clicks and rejections. To script it, run with
-`WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS=--remote-debugging-port=9333` and use CDP. CDP mouse events count
-as a user gesture, but they land in the page's widget, so a click *inside* the popup needs real input
-(`SetCursorPos` + `mouse_event`).
+`toggle` events, item clicks and rejections. To script it, run with `VISTA_REPL=1` and use `vistactl` (docs/repl.md). DevTools mouse input reaches
+the popup, also past the window's edge: a `vistactl click` on an option below the window fires its
+`click` (re-tested 2026-11-03 - the spike had found otherwise, sending CDP clicks at the page widget
+from outside).
 
 ## Sources
 

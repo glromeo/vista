@@ -1,0 +1,73 @@
+# The REPL: driving a vista app from an agent
+
+An agent that can run shell commands, but has no MCP (or no Chrome DevTools MCP), can drive every
+window of a vista app much as DevTools would: run script, read the accessibility tree, click and type,
+take screenshots, read the console and the network log.
+
+```sh
+VISTA_REPL=1 build/bin/Debug/stories.exe &      # or any app built on vista
+vistactl snapshot                               # waits for the app's pipe, up to 10 s
+vistactl click 16
+vistactl wait "value: 3"
+vistactl screenshot                             # prints the PNG's path
+```
+
+## How it works
+
+- `VISTA_REPL=<name>` in the environment (or `WebView::enableRepl(L"<name>")` before the first window)
+  makes the app serve `\\.\pipe\vista-<name>`; `1` or empty means `vista`. Off by default. Only local
+  clients of the same user can connect (the pipe's default security, remote clients rejected).
+- `vistactl [-n <name>] [--wait <s>] <command> [args...]` sends one command and prints the reply: on
+  stdout with exit code 0, or `error: ...` on stderr with exit code 1; 2 if no app serves the pipe. The
+  name defaults to `VISTA_REPL`'s value, else `vista`. With no command, it reads one command per line
+  from stdin: an interactive REPL, or a script piped in. There, what follows `eval`, `type`, `wait`,
+  `fill <el>` and `cdp <method>` is passed as written, quotes included.
+- Wire format, for clients other than vistactl: the pipe is in message mode; a request is a JSON array
+  of strings (the command's words), a reply `{"ok": bool, "text": string}`. A connection may send any
+  number of requests, one at a time. Commands run one at a time across connections.
+- Everything goes through WebView2's own DevTools protocol (`CallDevToolsProtocolMethod`, and event
+  receivers for the console and network logs), on each window's UI thread: no remote debugging port,
+  and nothing changes for an app that doesn't enable it.
+
+## Commands
+
+`vistactl help` lists them. A command goes to the selected window (`*` in `windows`), or to window N
+with a leading `@N`: `vistactl @2 snapshot`.
+
+| | |
+|---|---|
+| `windows`, `select <N>` | the windows, by number; commands go to window N from now on |
+| `open [url] [--width W --height H]`, `close`, `quit` | a new window (selected, sized in CSS px); close this one; close all |
+| `navigate <url>`, `back`, `forward`, `reload` | and wait for the page to load |
+| `eval [--on <el>] <code>` | script in the main frame, as the DevTools console runs it: top-level `await`, user activation (so `showUnboundedElement()` works). Prints the result as JSON. With `--on`, `<code>` is a function called with the element |
+| `snapshot` | the accessibility tree, a `[uid]` per node, same-origin iframes nested in place |
+| `click <el> [--double] [--right]`, `hover <el>`, `scroll <el> <dy> [dx]`, `drag <el> <el>` | mouse input |
+| `fill <el> <text>`, `type <text>`, `press <key> [count]` | replace a field's text (or pick a `<select>` option); insert text at the focus; keys and shortcuts: `Enter`, `Escape`, `ArrowDown`, `Control+A`, `Shift+Tab` |
+| `wait [--gone] [--timeout ms] <text>` | until the text is in the page, iframes included (or gone) |
+| `screenshot [file] [--full] [--on <el>] [--screen]` | a PNG, by default in `%TEMP%`; `--screen` takes the screen's pixels |
+| `console [--clear]` | console messages, exceptions (thrown objects previewed), navigations |
+| `network [--filter s] [--clear]`, `request <#n> [--full]` | the requests; one, with its response body |
+| `resize <w> <h>` | the page's size in CSS px |
+| `cdp <Domain.method> [json]` | any DevTools protocol method, for the rest |
+| `sleep [ms]` | for scripts, in shells that can't sleep |
+
+`<el>` is a uid from the **last** snapshot (a new snapshot renumbers), a CSS selector (looked up in
+same-origin iframes too), or `x,y` in CSS px of the viewport. A uid stays valid as long as its DOM node
+lives.
+
+## Notes
+
+- Input goes through DevTools (`Input.dispatchMouseEvent` / `dispatchKeyEvent`), hit-tested in the page,
+  so it doesn't need the window in front. It reaches an **unbounded popup** too, even past the window's
+  edge (verified on Edge 156: a click on an option below the window fired its `click`). `--native` on
+  `click`, `hover`, `scroll` and `drag` sends real mouse input to that point on screen instead, bringing
+  the window to the front first (with an Alt tap, which the page sees as a keystroke).
+- `screenshot` (DevTools) shows an open unbounded popup where it is in the page, clipped to the
+  viewport. `--screen` captures from the screen the window's client area and every visible window it
+  owns - so an unbounded popup past the window's edge - and whatever covers them.
+- The console and network logs start when the window's view is ready and keep the last 1000 entries.
+  Response bodies are kept by the browser for a while only: an old request's may be gone.
+- A text node from a snapshot (`StaticText`) is clicked at the middle of its text.
+- Windows created before the REPL was enabled are listed but can't be driven.
+- `eval` runs in the main frame; reach into a same-origin iframe through
+  `document.querySelector("iframe").contentDocument`, or with `--on` and an element in it.

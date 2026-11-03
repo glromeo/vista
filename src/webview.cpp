@@ -1,5 +1,6 @@
 #include "webview.h"
 #include "logger.h"
+#include "repl.h"
 #include <WebView2EnvironmentOptions.h>
 #include <filesystem>
 #include <format>
@@ -38,13 +39,30 @@ static std::vector<std::unique_ptr<WebView>> owned;
 static std::atomic<bool> quitting{false};
 // See setBrowserArguments(); read by every window's UI thread, so set before the first one
 static std::wstring browserArguments;
+static std::atomic<int> nextId{1};
 
 void WebView::setBrowserArguments(std::wstring args) {
   browserArguments = std::move(args);
 }
 
-WebView::WebView(Options opts) : opts(std::move(opts)), env(nullptr), ctrl(nullptr), view(nullptr) {
+void WebView::enableRepl(std::wstring name) {
+  Repl::start(std::move(name));
+}
+
+std::vector<WebView *> WebView::windows() {
+  std::lock_guard lock(registryMutex);
+  return registry;
+}
+
+void WebView::adopt(std::unique_ptr<WebView> window) {
+  std::lock_guard lock(registryMutex);
+  owned.push_back(std::move(window));
+}
+
+WebView::WebView(Options opts) : id(nextId++), opts(std::move(opts)), env(nullptr), ctrl(nullptr), view(nullptr) {
   initProcessContext();
+  Repl::startFromEnvironment();
+  devtools = Repl::attachable();
   {
     std::lock_guard lock(registryMutex);
     registry.push_back(this);
@@ -126,6 +144,7 @@ WebView::WebView(Options opts) : opts(std::move(opts)), env(nullptr), ctrl(nullp
 }
 
 WebView::~WebView() {
+  if (devtools) Repl::detach(this);
   close();
   std::lock_guard lock(registryMutex);
   std::erase(registry, this);
@@ -194,8 +213,7 @@ void WebView::open(int width, int height, std::wstring state, std::wstring url, 
   });
   logger.info(L"Opening window: " + url);
   window->navigateTo(url);
-  std::lock_guard lock(registryMutex);
-  owned.push_back(std::move(window));
+  adopt(std::move(window));
 }
 
 void WebView::postWndMsg(UINT msg, WPARAM wp, LPARAM lp) {
@@ -217,6 +235,10 @@ void WebView::postTask(FN &&fn) {
     taskQueue.push(std::move(task));
   }
   SIGNAL_TASKS();
+}
+
+void WebView::post(std::function<void()> fn) {
+  postTask(std::move(fn));
 }
 
 void WebView::processTasks() {
@@ -316,6 +338,7 @@ void WebView::onReady() const {
     setupWebResources(ext);
     setupWebInterop(ext);
   }
+  if (devtools) Repl::attach(this);
 
   onResize();
   SIGNAL_TASKS();

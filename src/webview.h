@@ -1,11 +1,15 @@
 #pragma once
 #include <atomic>
 #include <dwmapi.h>
+#include <functional>
 #include <future>
+#include <memory>
+#include <mutex>
 #include <optional>
 #include <queue>
 #include <string>
 #include <thread>
+#include <vector>
 #include <windows.h>
 #include <wil/com.h>
 #include "WebView2.h"
@@ -47,6 +51,9 @@ struct Task {
   virtual void run() = 0;
 };
 
+// What the REPL keeps of a window: its console and network logs, the uids of its last snapshot - repl.cpp
+struct DevTools;
+
 struct DragInfo {
   int startX;
   int startY;
@@ -54,6 +61,13 @@ struct DragInfo {
 };
 
 class WebView {
+  friend class Repl;
+
+  // 1, 2, ... in order of creation: how the REPL names windows
+  const int id;
+  // The REPL's, if it was enabled before this window was created; set once, in the constructor
+  std::shared_ptr<DevTools> devtools;
+
   std::thread uiThread;
   DWORD uiThreadId;
 
@@ -86,7 +100,13 @@ class WebView {
 
   template <typename FN>
   void postTask(FN&& fn);
+  void post(std::function<void()> fn);  // postTask, for code outside webview.cpp
   void processTasks();
+
+  // A copy of the registry: every live window, in order of creation
+  static std::vector<WebView*> windows();
+  // Owned by the registry until joinAll(), as a window opened from JS is
+  static void adopt(std::unique_ptr<WebView> window);
   void postWndMsg(UINT msg, WPARAM wp, LPARAM lp);
 
   void setupWebResources(wil::com_ptr<ICoreWebView2_3> ext) const;
@@ -123,4 +143,7 @@ public:
   // Process-wide - every window shares one browser process, whose environments must agree on them -
   // so set it before the first window; WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS adds to it
   static void setBrowserArguments(std::wstring args);
+  // Lets an agent drive every window through \\.\pipe\vista-<name> - see repl.cpp and vistactl.
+  // Also enabled by the environment variable VISTA_REPL=<name>. Windows created before it are left out
+  static void enableRepl(std::wstring name = L"vista");
 };

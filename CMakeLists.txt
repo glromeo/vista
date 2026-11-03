@@ -22,6 +22,7 @@ add_library(vista
         "${SRC_DIR}/window.cpp"
         "${SRC_DIR}/resources.cpp"
         "${SRC_DIR}/interop.cpp"
+        "${SRC_DIR}/repl.cpp"
 )
 
 target_include_directories(vista
@@ -59,6 +60,8 @@ target_link_libraries(vista
         comctl32
         dwmapi
         shlwapi
+        crypt32
+        windowscodecs
 )
 
 target_compile_definitions(vista PRIVATE
@@ -91,5 +94,17 @@ target_link_libraries(stories PRIVATE vista)
 target_include_directories(stories PRIVATE "${SRC_DIR}")
 
 set_target_properties(stories PROPERTIES
+        RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/bin"
+)
+
+# --- vistactl: drives a vista app through its REPL (VISTA_REPL=<name>) ---
+
+add_executable(vistactl "${CMAKE_CURRENT_SOURCE_DIR}/tools/vistactl.cpp")
+
+target_include_directories(vistactl PRIVATE "${SDK_DIR}/rapidjson/include")
+
+target_compile_definitions(vistactl PRIVATE WIN32_LEAN_AND_MEAN NOMINMAX)
+
+set_target_properties(vistactl PROPERTIES
         RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/bin"
 )
