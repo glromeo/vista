@@ -52,6 +52,7 @@ A single frameless window style (`src/window.cpp`):
 - `WS_OVERLAPPED | WS_MAXIMIZEBOX | WS_THICKFRAME`, no caption; `DwmExtendFrameIntoClientArea` with `-1` margins
 - `WM_NCCALCSIZE` insets the client area by the DPI-aware border size to keep native resize borders (only ~2px at the top — known, accepted limitation, see note in `window.cpp`)
 - Dragging, min/max/restore, snap and close are requested from JS (see Interop)
+- `WM_MOVE` calls `ctrl->NotifyParentWindowPositionChanged()`: without it the page's `screenX`/`screenY` never change after creation, and wizkit's popup layer relies on them to close an unbounded popup when the window moves
 
 There is no `floating` option anymore; the old main/floating split was removed.
 

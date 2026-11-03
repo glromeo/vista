@@ -63,12 +63,13 @@ is **merged** with it, not substituted for it (verified: the API stayed on with 
   `InvalidStateError` or `NotAllowedError` when a precondition fails.
 - **Geometry:** the surface takes the element's bounding box at the moment `show` is called, in viewport
   coordinates. So position the element (e.g. `position: fixed` under its anchor) **before** showing it.
-  A `box-shadow` is outside that box and gets clipped. Whether the surface follows later layout changes
-  or a window move was not tested.
+  A `box-shadow` is outside that box and gets clipped. It follows later layout changes of the element
+  (moving and resizing it), but **not a move of the window**: see [Window and focus](#window-and-focus).
 - **The window:** a top-level `Chrome_WidgetWin_1` owned by the browser process (`msedgewebview2.exe`),
   with style `WS_POPUP | WS_VISIBLE | WS_CLIPSIBLINGS | WS_CLIPCHILDREN` and ex-style
   `WS_EX_NOACTIVATE | WS_EX_NOREDIRECTIONBITMAP`, plus an `Intermediate D3D Window` child from the GPU
-  process. It never takes activation, so **keyboard focus stays in the page's window**. Keyboard
+  process. Its owner (`GW_OWNER`) is the vista window, so it stays above it and hides when it is
+  minimized. It never takes activation, so **keyboard focus stays in the page's window**. Keyboard
   handling belongs to the anchor (e.g. `aria-activedescendant`), not to the popup.
 - **iframes:** the API is exposed in a same-origin iframe (the wizkit story viewer's `story.html`
   frame on `http://localhost:3000`), and a surface shown from it is placed correctly relative to the
@@ -142,14 +143,43 @@ Two things make it hold:
 Opening itself is cheap: `showUnboundedElement()` resolves in ~3.5 ms, the OS window is on screen
 3–15 ms after the click, and handles and USER/GDI objects stay flat. The cost is all in the leak.
 
-## Not yet tested
+## Window and focus
 
-- Wheel scrolling and hover inside the popup.
-- Whether the popup closes by itself on a click outside it, on window deactivation, or when the window
-  moves or minimizes. Assume it does not, and hide it explicitly.
-- Monitors with different DPI, and the window being dragged while the popup is open.
-- A regular Edge or Chrome browser. The stories run there too, so components must feature-detect and
-  fall back to an in-page popup.
+Tested 2026-11-03 on the `Dropdown` story in `stories.exe`, with real input (`SetCursorPos` +
+`mouse_event`, `keybd_event`) and the window moved by `SetWindowPos`; one 3840×2160 monitor at 150%.
+
+- **Hover and wheel** work inside the popup: `pointerover` reaches the option under the cursor
+  (highlighted), and the wheel scrolls the menu (`wheel` then `scroll` on `.wk-dropdown-menu`).
+- **Window deactivated** (another app brought to the front): the page gets `blur`, and the browser
+  light-dismisses the surface (`beforetoggle` closed, cancelable). wizkit's `Dropdown` closes on the
+  blur; the layer cancels the dismissal and stays shown as its speck.
+- **Minimized**: the popup is an owned window, so it hides with the vista window and comes back on
+  restore. The page gets `blur` too, so the `Dropdown` has closed by then.
+- **Dragged by wizkit's `TitleBar`, or snapped by Win+Arrow**: also a `blur` (the title bar takes the
+  focus; Snap Assist takes the foreground), so the popup has closed before the window moves.
+- **Moved with the page keeping the focus** (`setPlacement()`, `SetWindowPos`, Win+Shift+Arrow
+  across monitors): **the surface stays where it was on screen**, cut off from its anchor. Nothing in
+  the page changes: the element's rect is in viewport coordinates.
+  - A layout change of the element then moves the surface to the right place, but, moved while
+    expanded, its content is drawn offset by exactly the window's move (the glitch under *Move it
+    only while it is collapsed*). Collapse, two frames, grow puts it right.
+  - The page can only notice the move through `screenX`/`screenY`, and those stay where the window
+    was created **unless the host calls `ICoreWebView2Controller::NotifyParentWindowPositionChanged()`**
+    on `WM_MOVE`, which vista now does. With it they follow the window on the next frame.
+  - So wizkit's popup layer closes an unbounded popup when `screenX`/`screenY` change (checked in the
+    same frame loop that follows its anchor), as a native menu closes when its window moves. The next
+    open, as a speck, lands in the right place.
+  - Without the notification the surface (and a `<select>`'s list) still opens in the right place
+    after a move: Chromium places popups from the window's actual position. It is only the page's
+    view of where the window is that goes stale.
+- **The speck stays behind** where the last popup was: a transparent 2×2 px owned window, which
+  takes the mouse input on those pixels. It moves along on the next open.
+
+### Not yet tested
+
+- Monitors with different DPI (one monitor only here), and dragging the window across them.
+- A regular Edge or Chrome browser. The stories run there too; wizkit's popup layer feature-detects
+  `showUnboundedElement` and falls back to an in-page popover, but that path was not tried in a browser.
 
 ## How to reproduce
 

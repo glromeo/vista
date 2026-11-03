@@ -126,6 +126,14 @@ LRESULT CALLBACK WebView::WndProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lPa
         }
       }
       return TRUE;
+    case WM_MOVE:
+      // WebView2 doesn't watch its parent window: told nothing, the page's screenX/screenY stay
+      // where the window was created, and the page can't tell that it moved (wizkit's popup layer
+      // closes an unbounded popup on it, as the surface doesn't follow the window)
+      if (self->ctrl) {
+        self->ctrl->NotifyParentWindowPositionChanged();
+      }
+      return 0;
     case WM_EXITSIZEMOVE:
       // A move or resize by the user ended: the page saves where the window is
       self->postPlacement();
