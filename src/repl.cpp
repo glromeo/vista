@@ -9,6 +9,7 @@
 #include <deque>
 #include <filesystem>
 #include <format>
+#include <fstream>
 #include <map>
 #include <optional>
 #include <set>
@@ -177,6 +178,26 @@ struct DevTools {
 
   std::vector<wil::com_ptr<ICoreWebView2DevToolsProtocolEventReceiver>> receivers;
 
+  // `events listen`: what's buffered, the last MAX_EVENTS events, by the number `events` shows
+  static constexpr size_t MAX_EVENTS = 1000;
+  struct Event {
+    int n;
+    std::string name, json;
+  };
+  std::deque<Event> events;
+  int eventCount = 0;
+  struct Listener {
+    wil::com_ptr<ICoreWebView2DevToolsProtocolEventReceiver> receiver;
+    EventRegistrationToken token;
+  };
+  std::map<std::string, Listener> listeners;  // the UI thread's, but for their names: under the mutex
+
+  // `trace`: Tracing.dataCollected's events, joined by commas, until Tracing.tracingComplete
+  bool tracing = false;
+  std::string trace;
+  size_t traceEvents = 0;
+  std::atomic<bool> traceComplete{false};
+
   void log(std::string line) {
     std::lock_guard lock(mutex);
     console.push_back(std::move(line));
@@ -272,6 +293,16 @@ void onEvent(DevTools& dt, const std::string& name, const Document& e) {
   } else if (name == "Page.javascriptDialogClosed") {
     std::lock_guard lock(dt.mutex);
     dt.dialog.reset();
+  } else if (name == "Tracing.dataCollected") {
+    const Value* value = member(e, "value");
+    if (!value || !value->IsArray()) return;
+    std::lock_guard lock(dt.mutex);
+    for (auto& event : value->GetArray()) {
+      if (dt.traceEvents++) dt.trace += ',';
+      dt.trace += serialize(event);
+    }
+  } else if (name == "Tracing.tracingComplete") {
+    dt.traceComplete = true;
   } else if (name == "Network.requestWillBeSent") {
     std::string url = str(e, {"request", "url"});
     if (url.starts_with("data:")) return;
@@ -317,7 +348,8 @@ void REPL::attach(const WebView* window) {
   auto& view = window->view;
   static const char* events[] = {
       "Runtime.consoleAPICalled", "Runtime.exceptionThrown", "Log.entryAdded", "Page.frameNavigated",
-      "Page.javascriptDialogOpening", "Page.javascriptDialogClosed", "Network.requestWillBeSent", "Network.responseReceived", "Network.loadingFinished", "Network.loadingFailed",
+      "Page.javascriptDialogOpening", "Page.javascriptDialogClosed", "Tracing.dataCollected", "Tracing.tracingComplete",
+      "Network.requestWillBeSent", "Network.responseReceived", "Network.loadingFinished", "Network.loadingFailed",
   };
   for (const char* event : events) {
     wil::com_ptr<ICoreWebView2DevToolsProtocolEventReceiver> receiver;
@@ -1155,6 +1187,198 @@ struct REPL::W {
     return out;
   }
 
+  ////////////////////////////////////////////////////////////////////////////////////////////////////////////////////
+  // Events and traces
+
+  static std::string listen(WebView* w, const Words& names) {
+    DevTools* d = &dt(w);
+    for (auto& name : names) {
+      if (name.find('.') == std::string::npos) throw Error(name + ": not an event - Domain.event, e.g. Animation.animationStarted");
+    }
+    // the handlers run on the UI thread while the view lives, and the window's DevTools outlive the view
+    onUi(w, [w, d, names] {
+      if (!w->view) throw Error("window closed");
+      for (auto& name : names) {
+        if (d->listeners.contains(name)) continue;
+        wil::com_ptr<ICoreWebView2DevToolsProtocolEventReceiver> receiver;
+        if (FAILED(w->view->GetDevToolsProtocolEventReceiver(wide(name).c_str(), &receiver))) throw Error("cannot listen to " + name);
+        EventRegistrationToken token;
+        receiver->add_DevToolsProtocolEventReceived(
+            Callback<ICoreWebView2DevToolsProtocolEventReceivedEventHandler>(
+                [d, name](ICoreWebView2*, ICoreWebView2DevToolsProtocolEventReceivedEventArgs* args) -> HRESULT {
+                  wil::unique_cotaskmem_string json;
+                  if (SUCCEEDED(args->get_ParameterObjectAsJson(&json))) {
+                    std::lock_guard lock(d->mutex);
+                    d->events.push_back({++d->eventCount, name, utf8(json.get())});
+                    if (d->events.size() > DevTools::MAX_EVENTS) d->events.pop_front();
+                  }
+                  return S_OK;
+                }).Get(),
+            &token);
+        std::lock_guard lock(d->mutex);
+        d->listeners[name] = {receiver, token};
+      }
+    });
+    return "listening to " + join(names, 0, ", ") + " - enable its domain if it isn't: cdp <Domain>.enable";
+  }
+
+  // `names` empty: all of them
+  static std::string unlisten(WebView* w, const Words& names) {
+    DevTools* d = &dt(w);
+    return onUi(w, [d, names] {
+      std::lock_guard lock(d->mutex);
+      Words stopped;
+      for (auto it = d->listeners.begin(); it != d->listeners.end();) {
+        if (names.empty() || std::find(names.begin(), names.end(), it->first) != names.end()) {
+          it->second.receiver->remove_DevToolsProtocolEventReceived(it->second.token);
+          stopped.push_back(it->first);
+          it = d->listeners.erase(it);
+        } else {
+          ++it;
+        }
+      }
+      return stopped.empty() ? std::string("not listening to any of them") : "stopped " + join(stopped, 0, ", ");
+    });
+  }
+
+  static std::string events(WebView* w, const Args& a) {
+    DevTools& d = dt(w);
+    std::lock_guard lock(d.mutex);
+    Words names;
+    for (auto& [name, l] : d.listeners) names.push_back(name);
+    std::string out = names.empty() ? "listening to nothing - events listen <Domain.event> ...\n" : "listening to " + join(names, 0, ", ") + "\n";
+    const std::string filter = a.get("filter");
+    const size_t max = a.has("full") ? std::string::npos : 300;
+    for (auto& e : d.events) {
+      if (!filter.empty() && e.name.find(filter) == std::string::npos && e.json.find(filter) == std::string::npos) continue;
+      out += std::format("#{} {} {}\n", e.n, e.name, e.json.size() > max ? e.json.substr(0, max) + "... (--full)" : e.json);
+    }
+    if (a.has("clear")) d.events.clear();
+    return out;
+  }
+
+  // What Puppeteer's page.tracing records, plus loading (paint metrics)
+  static constexpr const char* TRACE_CATEGORIES =
+      "-*,devtools.timeline,v8.execute,disabled-by-default-devtools.timeline,disabled-by-default-devtools.timeline.frame,"
+      "toplevel,blink.console,blink.user_timing,latencyInfo,loading,disabled-by-default-devtools.timeline.stack,"
+      "disabled-by-default-v8.cpu_profiler";
+
+  static std::string traceStart(WebView* w, const Args& a) {
+    DevTools& d = dt(w);
+    {
+      std::lock_guard lock(d.mutex);
+      if (d.tracing) throw Error("a trace is running - trace stop [file]");
+      d.tracing = true;
+      d.trace.clear();
+      d.traceEvents = 0;
+    }
+    d.traceComplete = false;
+    std::string categories = a.get("categories", TRACE_CATEGORIES);
+    if (a.has("screenshots")) categories += ",disabled-by-default-devtools.screenshot";
+    std::string included, excluded;
+    for (size_t at = 0; at <= categories.size();) {
+      size_t comma = std::min(categories.find(',', at), categories.size());
+      std::string c = categories.substr(at, comma - at);
+      at = comma + 1;
+      if (c.empty()) continue;
+      std::string& list = c.starts_with('-') ? excluded : included;
+      list += (list.empty() ? "" : ",") + quote(c.starts_with('-') ? c.substr(1) : c);
+    }
+    try {
+      cdp(w, "Tracing.start",
+          std::format(R"({{"transferMode":"ReportEvents","traceConfig":{{"includedCategories":[{}],"excludedCategories":[{}]}}}})",
+                      included, excluded));
+    } catch (...) {
+      std::lock_guard lock(d.mutex);
+      d.tracing = false;
+      throw;
+    }
+    return "tracing - `trace stop [file]` ends it";
+  }
+
+  static std::string traceStop(WebView* w, const Args& a) {
+    DevTools& d = dt(w);
+    {
+      std::lock_guard lock(d.mutex);
+      if (!d.tracing) throw Error("no trace is running - trace start");
+    }
+    cdp(w, "Tracing.end");
+    const auto until = steady_clock::now() + seconds(60);
+    while (!d.traceComplete) {
+      if (w->closed) throw Error(std::format("window {} closed", w->id));
+      if (steady_clock::now() > until) throw Error("the trace did not complete in time");
+      std::this_thread::sleep_for(milliseconds(20));
+    }
+    std::string body;
+    size_t count;
+    {
+      std::lock_guard lock(d.mutex);
+      body = std::move(d.trace);
+      count = d.traceEvents;
+      d.trace.clear();
+      d.tracing = false;
+    }
+    namespace fs = std::filesystem;
+    static int traces = 0;
+    const fs::path p = fs::absolute(a.words.empty() ? fs::temp_directory_path() / std::format(L"vista-{}-trace-{}.json", pipeName, ++traces)
+                                                    : fs::path(wide(a.words[0])));
+    std::ofstream file(p, std::ios::binary);
+    file << R"({"traceEvents":[)" << body << "]}";
+    file.close();
+    if (!file) throw Error("cannot write " + utf8(p.wstring()));
+    return std::format("{}\n{} events, {:.1f} MB - open it in DevTools' Performance panel, or ui.perfetto.dev\n{}", utf8(p.wstring()),
+                       count, (body.size() + 20) / 1048576.0, summarize("[" + body + "]"));
+  }
+
+  // What stands out in a trace: its span, the main threads' long tasks, paint metrics
+  static std::string summarize(const std::string& events) {
+    Document d;
+    if (d.Parse(events.c_str()).HasParseError() || !d.IsArray()) return "(unreadable trace)";
+    std::set<std::pair<double, double>> mainThreads;  // pid, tid of every CrRendererMain
+    double first = 0, last = 0, navigationStart = 0;
+    for (auto& e : d.GetArray()) {
+      if (str(e, {"ph"}) == "M" && str(e, {"name"}) == "thread_name" && str(e, {"args", "name"}) == "CrRendererMain") {
+        mainThreads.insert({num(e, {"pid"}), num(e, {"tid"})});
+      }
+      const double ts = num(e, {"ts"});
+      if (ts <= 0) continue;
+      if (!first || ts < first) first = ts;
+      last = std::max(last, ts + num(e, {"dur"}));
+      if (str(e, {"name"}) == "navigationStart") navigationStart = ts;
+    }
+    struct Task {
+      double ts, dur;
+    };
+    std::vector<Task> tasks;
+    double blocking = 0, fcp = 0, lcp = 0, cls = 0;
+    for (auto& e : d.GetArray()) {
+      const std::string name = str(e, {"name"});
+      const double ts = num(e, {"ts"});
+      if (name == "RunTask" && str(e, {"ph"}) == "X" && mainThreads.contains({num(e, {"pid"}), num(e, {"tid"})})) {
+        const double dur = num(e, {"dur"});
+        if (dur >= 50000) {
+          tasks.push_back({ts, dur});
+          blocking += dur - 50000;
+        }
+      } else if (navigationStart && ts >= navigationStart) {
+        if (name == "firstContentfulPaint" && !fcp) fcp = ts;
+        else if (name == "largestContentfulPaint::Candidate") lcp = ts;
+        else if (name == "LayoutShift" && !flag(e, {"args", "data", "had_recent_input"})) cls += num(e, {"args", "data", "weighted_score_delta"});
+      }
+    }
+    std::string out = std::format("span {:.0f} ms", (last - first) / 1000);
+    if (fcp) out += std::format(", first contentful paint {:.0f} ms", (fcp - navigationStart) / 1000);
+    if (lcp) out += std::format(", largest contentful paint {:.0f} ms", (lcp - navigationStart) / 1000);
+    if (navigationStart) out += std::format(", layout shift {:.3f}", cls);
+    out += std::format("\n{} long task{} (50 ms or more) on the pages' main threads, blocking {:.0f} ms", tasks.size(),
+                       tasks.size() == 1 ? "" : "s", blocking / 1000);
+    std::sort(tasks.begin(), tasks.end(), [](auto& x, auto& y) { return x.dur > y.dur; });
+    for (size_t i = 0; i < tasks.size() && i < 5; i++) {
+      out += std::format("\n  {:.0f} ms at {:.0f} ms", tasks[i].dur / 1000, (tasks[i].ts - first) / 1000);
+    }
+    return out;
+  }
+
   // A RemoteObject as JS tests it
   static bool truthy(const Value& r) {
     const std::string type = str(r, {"type"});
@@ -1232,6 +1456,10 @@ console [--clear]                console messages, exceptions and navigations
 network [--filter s] [--clear]   the requests;  request <#n> [--full]  one, with its response body
 resize <width> <height>          the page's size, in CSS px
 cdp <Domain.method> [json]       any DevTools protocol method
+events listen <Domain.event> ... buffers those events (the last 1000); enable their domain with cdp
+events [--filter s] [--full] [--clear]   the buffered events;  events stop [<Domain.event> ...]
+trace start [--categories c,-d] [--screenshots]   records a performance trace
+trace stop [file]                writes it (by default in %TEMP%) and summarizes it: long tasks, paints
 sleep [ms]
 
 <el> is a uid from the last snapshot, a CSS selector (also looked up in same-origin iframes), or x,y in
@@ -1574,6 +1802,24 @@ std::string REPL::W::dispatch(const Words& words) {
     if (a.words.size() < 2) throw Error("usage: resize <width> <height>   (CSS px of the page)");
     resize(w, integer(a.words[0], "width"), integer(a.words[1], "height"));
     return windows();
+  }
+  if (cmd == "events") {
+    auto a = args({"filter"});
+    if (!a.words.empty() && a.words[0] == "listen") {
+      if (a.words.size() < 2) throw Error("usage: events listen <Domain.event> [...]");
+      return listen(w, Words(a.words.begin() + 1, a.words.end()));
+    }
+    if (!a.words.empty() && a.words[0] == "stop") return unlisten(w, Words(a.words.begin() + 1, a.words.end()));
+    if (!a.words.empty()) throw Error("usage: events [--filter s] [--full] [--clear] | events listen <Domain.event> ... | events stop [...]");
+    return events(w, a);
+  }
+  if (cmd == "trace") {
+    auto a = args({"categories"});
+    const std::string sub = a.words.empty() ? "" : a.words[0];
+    if (!a.words.empty()) a.words.erase(a.words.begin());
+    if (sub == "start") return traceStart(w, a);
+    if (sub == "stop") return traceStop(w, a);
+    throw Error("usage: trace start [--categories c,-d,...] [--screenshots] | trace stop [file]");
   }
   if (cmd == "cdp") {
     auto a = textArgs({"timeout"});

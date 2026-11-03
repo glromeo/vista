@@ -56,6 +56,10 @@ with a leading `@N`: `vistactl @2 snapshot`.
 | `network [--filter s] [--clear]`, `request <#n> [--full]` | the requests; one, with its response body |
 | `resize <w> <h>` | the page's size in CSS px |
 | `cdp <Domain.method> [json]` | any DevTools protocol method, for the rest |
+| `events listen <Domain.event> ...`, `events stop [...]` | buffer DevTools events (the last 1000), for what `cdp` starts: `events listen Animation.animationStarted` then `cdp Animation.enable`. `stop` with no names stops them all |
+| `events [--filter s] [--full] [--clear]` | the buffered events, `#n Domain.event {params}`, params cut at 300 characters without `--full` |
+| `trace start [--categories c,-d,...] [--screenshots]` | record a performance trace: by default the categories Puppeteer records, plus `loading`; `--screenshots` adds the frames |
+| `trace stop [file]` | write it (by default in `%TEMP%`), to open in DevTools' Performance panel or ui.perfetto.dev, and summarize it: span, first and largest contentful paint and layout shift (when a navigation is in it), the main threads' long tasks (50 ms or more) and the time they blocked |
 | `sleep [ms]` | for scripts, in shells that can't sleep |
 
 `<el>` is a uid from the **last** snapshot (a new snapshot renumbers), a CSS selector (looked up in
@@ -76,6 +80,10 @@ lives.
   that needs the page fails at once (rather than timing out) until `dialog` answers it. Dialogs are
   logged in `console` too.
 - `wait`'s options come before its text or expression: what follows is taken as written.
+- vistactl makes the files `upload`, `screenshot` and `trace stop` name absolute against its own
+  directory; the app's working directory is another.
+- `events` only sees what happens after `events listen`. Events from a cross-origin iframe, which has
+  a DevTools session of its own, are untested.
 - The console and network logs start when the window's view is ready and keep the last 1000 entries.
   Response bodies are kept by the browser for a while only: an old request's may be gone.
 - A text node from a snapshot (`StaticText`) is clicked at the middle of its text.

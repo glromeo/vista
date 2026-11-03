@@ -149,17 +149,26 @@ std::vector<std::string> parse(const std::string& line) {
   return words;
 }
 
-// upload's files are relative to where vistactl runs, not to the app: they go absolute
+// Files named on the command line are relative to where vistactl runs, not to the app: they go absolute.
+// upload <el> <file>...,  screenshot [file] [--on <el>],  trace stop [file]
 void absolutize(std::vector<std::string>& words) {
   size_t cmd = !words.empty() && words[0].starts_with("@") ? 1 : 0;
-  if (cmd >= words.size() || words[cmd] != "upload") return;
-  bool element = true;
+  if (cmd >= words.size()) return;
+  const std::string& name = words[cmd];
+  size_t skip;  // positional words before the files
+  size_t files = SIZE_MAX;
+  if (name == "upload") skip = 1;
+  else if (name == "screenshot" || name == "shot") skip = 0, files = 1;
+  else if (name == "trace" && cmd + 1 < words.size() && words[cmd + 1] == "stop") skip = 1, files = 1;
+  else return;
+  size_t positional = 0;
   for (size_t i = cmd + 1; i < words.size(); i++) {
-    if (words[i].starts_with("--")) continue;
-    if (element) {
-      element = false;
+    if (words[i].starts_with("--")) {
+      if (words[i] == "--on" || words[i] == "--categories") i++;  // its value
       continue;
     }
+    if (positional++ < skip) continue;
+    if (positional - skip > files) break;
     std::wstring path = wide(words[i]);
     wchar_t full[MAX_PATH * 4];
     DWORD n = GetFullPathNameW(path.c_str(), MAX_PATH * 4, full, nullptr);
