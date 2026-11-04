@@ -1,4 +1,8 @@
 function interop(opts) {
+    // WebView2 runs this in every frame, but an iframe's messages go to its own frame, not to the window,
+    // and the metrics host object is the top frame's: a chrome.vista there would do nothing (and asking
+    // for metrics there rejects, uncaught). Same-origin frames can reach window.top.chrome.vista
+    if (window !== window.top) return;
     const {webview} = window.chrome;
     const {metrics} = webview.hostObjects;
     const placementListeners = new Set();

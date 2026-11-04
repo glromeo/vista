@@ -57,6 +57,8 @@ uid() { "${V[@]}" snapshot | grep -m1 "$1 \"$2\"" | sed -E 's/.*\[([0-9]+)\].*/\
 # --- start
 ok "the page loads" found wait --timeout 20000 --selector '#count'
 ok "windows" '"REPL test"' windows
+js "chrome.vista in the top frame only" '"object undefined"' 'typeof chrome.vista + " " + typeof document.querySelector("iframe").contentWindow.chrome.vista'
+report "no uncaught exception on load" "$("${V[@]}" console | grep -q Uncaught || echo 1)" "$("${V[@]}" console)" "no Uncaught"
 
 # --- eval
 js "eval" 2 '1 + 1'

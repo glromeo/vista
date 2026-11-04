@@ -66,7 +66,7 @@ There is no `floating` option anymore; the old main/floating split was removed.
 
 ### Interop (`src/interop.cpp`, `src/interop.js`)
 
-- `interop.js` is injected via `AddScriptToExecuteOnDocumentCreated` as an IIFE receiving `Options` as JSON, and defines `window.chrome.vista`:
+- `interop.js` is injected via `AddScriptToExecuteOnDocumentCreated` as an IIFE receiving `Options` as JSON, and defines `window.chrome.vista` - in the top frame only: WebView2 runs it in iframes too, where messages go to the frame's own `WebMessageReceived` and the `metrics` host object doesn't exist (reading it rejected, uncaught), so a `chrome.vista` there was dead. Same-origin iframes can use `window.top.chrome.vista`:
   - `webRoot`
   - `state` — the JSON `open()` handed this window (`Options::state`, injected raw), `null` for one the native app opened
   - `dragStart(e)` / `drag(e)` / `dragEnd(e)` — window move using screen coords (scaled by DPI natively)
