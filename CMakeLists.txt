@@ -62,6 +62,7 @@ target_link_libraries(vista
         shlwapi
         crypt32
         windowscodecs
+        shcore
 )
 
 target_compile_definitions(vista PRIVATE

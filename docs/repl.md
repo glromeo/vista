@@ -55,6 +55,18 @@ with a leading `@N`: `vistactl @2 snapshot`.
 | `console [--clear]` | console messages, exceptions (thrown objects previewed), navigations |
 | `network [--filter s] [--clear]`, `request <#n> [--full]` | the requests; one, with its response body |
 | `resize <w> <h>` | the page's size in CSS px |
+| `window` | the native window: state (normal, maximized, minimized; hidden; foreground), normal placement, DPI, monitor |
+| `window minimize\|maximize\|restore\|focus`, `window monitors` | as the page's `chrome.vista` calls do; `focus` brings it to the front (restoring it if minimized); the monitors with their work areas and DPI |
+| `window move <x> <y>`, `window place <x> <y> <w> <h> [--maximized]` | physical px of the virtual screen, as `chrome.vista.setPlacement()`: the page gets the new placement; refused on no monitor |
+| `emulate`, `emulate reset` | the DevTools overrides in force; all off |
+| `emulate network offline\|slow-3g\|fast-3g\|slow-4g\|fast-4g\|none` | Chrome DevTools' presets; or `--latency ms --down kbps --up kbps`. Only for real network requests: the app's `https://web.local/` files aren't throttled |
+| `emulate cpu <slowdown>\|none` | e.g. `4`: four times slower |
+| `emulate geolocation <lat> <lon> [accuracy]\|none` | grants the permission too, or WebView2 prompts the user |
+| `emulate permission <name> granted\|denied\|prompt`, `emulate permission none` | a permission for every origin (`notifications`, `camera`, `clipboard-read`...), so that WebView2 doesn't prompt; `none` resets them |
+| `emulate media dark\|light\|reduce\|print\|screen\|<feature>=<value> ...\|none` | `prefers-color-scheme`, `prefers-reduced-motion`, the media type, any media feature; they add up until `none` |
+| `emulate timezone <id>\|none`, `emulate locale <id>\|none` | `Asia/Tokyo`; `de-DE` (Intl's default locale) |
+| `emulate viewport <w>x<h> [--dpr k] [--mobile]\|none` | device metrics; with `--mobile` a page without a viewport meta tag lays out 980 px wide, as on a phone |
+| `emulate touch on\|off`, `emulate useragent <string>\|none` | |
 | `cdp <Domain.method> [json]` | any DevTools protocol method, for the rest |
 | `events listen <Domain.event> ...`, `events stop [...]` | buffer DevTools events (the last 1000), for what `cdp` starts: `events listen Animation.animationStarted` then `cdp Animation.enable`. `stop` with no names stops them all |
 | `events [--filter s] [--full] [--clear]` | the buffered events, `#n Domain.event {params}`, params cut at 300 characters without `--full` |
@@ -80,6 +92,11 @@ lives.
   that needs the page fails at once (rather than timing out) until `dialog` answers it. Dialogs are
   logged in `console` too.
 - `wait`'s options come before its text or expression: what follows is taken as written.
+- Overrides belong to the window's DevTools session: they hold across navigations and reloads, until
+  turned off or the window closes. WebView2's own prompts (permissions) are outside the page, like its
+  dialogs' were: DevTools input can't answer them, so grant permissions first with `emulate permission`.
+- A minimized window's page keeps running (`visibilityState` stays `visible`), but its view is shrunk
+  with the window: screenshots of it are a sliver.
 - vistactl makes the files `upload`, `screenshot` and `trace stop` name absolute against its own
   directory; the app's working directory is another.
 - `events` only sees what happens after `events listen`. Events from a cross-origin iframe, which has

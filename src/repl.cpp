@@ -4,6 +4,7 @@
 #include <wrl.h>
 #include <wincrypt.h>
 #include <wincodec.h>
+#include <shellscalingapi.h>
 #include <algorithm>
 #include <chrono>
 #include <deque>
@@ -175,6 +176,10 @@ struct DevTools {
 
   // the REPL's thread only, under the command lock: uid -> backend DOM node id
   std::unordered_map<int, int> uids;
+  // and what `emulate` set, as it shows it - DevTools has no getters for overrides: kind -> shown
+  std::map<std::string, std::string> emulation;
+  std::map<std::string, std::string> mediaFeatures;  // name -> value; "media" for the media type
+  std::map<std::string, std::string> permissions;    // name -> granted, denied or prompt
 
   std::vector<wil::com_ptr<ICoreWebView2DevToolsProtocolEventReceiver>> receivers;
 
@@ -1188,6 +1193,298 @@ struct REPL::W {
   }
 
   ////////////////////////////////////////////////////////////////////////////////////////////////////////////////////
+  // Emulation: DevTools overrides, kept by the view's session across navigations
+
+  static double number(const std::string& s, const char* what) {
+    try {
+      size_t n = 0;
+      double d = std::stod(s, &n);
+      if (n == s.size()) return d;
+    } catch (...) {
+    }
+    throw Error(std::format("{}: not a number: {}", what, s));
+  }
+
+  static constexpr const char* EMULATE_USAGE = R"(usage:
+emulate network offline|slow-3g|fast-3g|slow-4g|fast-4g|none   or  emulate network --latency ms --down kbps --up kbps
+emulate cpu <slowdown>|none                 e.g. 4: four times slower
+emulate geolocation <lat> <lon> [accuracy]|none
+emulate media dark|light|reduce|print|screen|<feature>=<value> ...|none
+emulate timezone <IANA id>|none             e.g. Asia/Tokyo
+emulate locale <BCP 47>|none                e.g. de-DE
+emulate viewport <w>x<h> [--dpr k] [--mobile]|none
+emulate touch on|off
+emulate useragent <string>|none
+emulate permission <name> granted|denied|prompt   or  emulate permission none      e.g. notifications
+emulate reset                               all of them off)";
+
+  // A permission's state, overridden for every origin: what keeps WebView2 from prompting the user
+  static void setPermission(WebView* w, const std::string& name, const std::string& setting) {
+    DevTools& d = dt(w);
+    cdp(w, "Browser.setPermission", std::format(R"({{"permission":{{"name":{}}},"setting":{}}})", quote(name), quote(setting)));
+    d.permissions[name] = setting;
+    std::string shown;
+    for (auto& [n, s] : d.permissions) shown += (shown.empty() ? "" : ", ") + n + " " + s;
+    d.emulation["permission"] = shown;
+  }
+
+  // One kind of override; `words` after the kind. Returns how it's shown, empty once off
+  static std::string emulateOne(WebView* w, const std::string& kind, const Args& a) {
+    DevTools& d = dt(w);
+    const Words& v = a.words;
+    const bool off = v.empty() ? false : v[0] == "none" || v[0] == "off";
+    auto need = [&](size_t n) {
+      if (v.size() < n) throw Error(EMULATE_USAGE);
+    };
+    if (kind == "network") {
+      struct Preset {
+        const char* name;
+        double latency, down, up;  // ms, bytes/s - Chrome DevTools' presets
+      };
+      static const Preset presets[] = {
+          {"slow-3g", 2000, 50000, 50000},
+          {"fast-3g", 562.5, 180000, 84375},
+          {"slow-4g", 562.5, 180000, 84375},
+          {"fast-4g", 165, 1012500, 168750},
+      };
+      bool offline = false;
+      double latency = 0, down = -1, up = -1;
+      std::string shown;
+      if (a.has("latency") || a.has("down") || a.has("up")) {
+        latency = number(a.get("latency", "0"), "--latency");
+        down = a.has("down") ? number(a.get("down"), "--down") * 1000 / 8 : -1;
+        up = a.has("up") ? number(a.get("up"), "--up") * 1000 / 8 : -1;
+        shown = std::format("latency {} ms, down {} kbps, up {} kbps", fmt(latency), a.get("down", "-"), a.get("up", "-"));
+      } else {
+        need(1);
+        if (v[0] == "offline") {
+          offline = true;
+          shown = "offline";
+        } else if (!off) {
+          auto p = std::find_if(std::begin(presets), std::end(presets), [&](auto& p) { return v[0] == p.name; });
+          if (p == std::end(presets)) throw Error("no network preset " + v[0] + " - offline, slow-3g, fast-3g, slow-4g, fast-4g, none");
+          latency = p->latency, down = p->down, up = p->up;
+          shown = v[0];
+        }
+      }
+      cdp(w, "Network.emulateNetworkConditions",
+          std::format(R"({{"offline":{},"latency":{},"downloadThroughput":{},"uploadThroughput":{}}})", offline, latency, down, up));
+      return shown;
+    }
+    if (kind == "cpu") {
+      need(1);
+      const double rate = off ? 1 : number(v[0], "cpu");
+      if (rate < 1) throw Error("cpu: a slowdown, 1 or more");
+      cdp(w, "Emulation.setCPUThrottlingRate", std::format(R"({{"rate":{}}})", rate));
+      return rate == 1 ? "" : std::format("{}x slower", fmt(rate));
+    }
+    if (kind == "geolocation") {
+      need(1);
+      if (off) {
+        cdp(w, "Emulation.clearGeolocationOverride");
+        return "";
+      }
+      need(2);
+      const double lat = number(v[0], "latitude"), lon = number(v[1], "longitude");
+      const double accuracy = v.size() > 2 ? number(v[2], "accuracy") : 100;
+      cdp(w, "Emulation.setGeolocationOverride", std::format(R"({{"latitude":{},"longitude":{},"accuracy":{}}})", lat, lon, accuracy));
+      // or WebView2 asks the user first, in a prompt DevTools input can't reach
+      setPermission(w, "geolocation", "granted");
+      return std::format("{}, {} (within {} m)", fmt(lat), fmt(lon), fmt(accuracy));
+    }
+    if (kind == "permission") {
+      need(1);
+      if (off) {
+        cdp(w, "Browser.resetPermissions");
+        d.permissions.clear();
+        d.emulation.erase("permission");
+        return "";
+      }
+      need(2);
+      if (v[1] != "granted" && v[1] != "denied" && v[1] != "prompt") throw Error("emulate permission <name> granted|denied|prompt");
+      setPermission(w, v[0], v[1]);
+      return d.emulation["permission"];
+    }
+    if (kind == "media") {
+      need(1);
+      auto& f = d.mediaFeatures;
+      if (off) {
+        f.clear();
+      } else {
+        for (auto& word : v) {
+          if (word == "dark" || word == "light") f["prefers-color-scheme"] = word;
+          else if (word == "reduce") f["prefers-reduced-motion"] = "reduce";
+          else if (word == "print" || word == "screen") f["media"] = word;
+          else if (auto eq = word.find('='); eq != std::string::npos && eq > 0) f[word.substr(0, eq)] = word.substr(eq + 1);
+          else throw Error("emulate media: dark, light, reduce, print, screen, or <feature>=<value> - not " + word);
+        }
+      }
+      std::string features, shown;
+      for (auto& [name, value] : f) {
+        if (!shown.empty()) shown += ", ";
+        shown += name == "media" ? value : name + ": " + value;
+        if (name == "media") continue;
+        features += std::format(R"({}{{"name":{},"value":{}}})", features.empty() ? "" : ",", quote(name), quote(value));
+      }
+      cdp(w, "Emulation.setEmulatedMedia",
+          std::format(R"({{"media":{},"features":[{}]}})", quote(f.contains("media") ? f["media"] : ""), features));
+      return shown;
+    }
+    if (kind == "timezone") {
+      need(1);
+      cdp(w, "Emulation.setTimezoneOverride", std::format(R"({{"timezoneId":{}}})", quote(off ? "" : v[0])));
+      return off ? "" : v[0];
+    }
+    if (kind == "locale") {
+      need(1);
+      cdp(w, "Emulation.setLocaleOverride", off ? "{}" : std::format(R"({{"locale":{}}})", quote(v[0])));
+      return off ? "" : v[0];
+    }
+    if (kind == "viewport") {
+      need(1);
+      if (off) {
+        cdp(w, "Emulation.clearDeviceMetricsOverride");
+        return "";
+      }
+      const auto x = v[0].find('x');
+      if (x == std::string::npos) throw Error("emulate viewport <width>x<height> - CSS px, e.g. 390x844");
+      const int width = integer(v[0].substr(0, x), "width"), height = integer(v[0].substr(x + 1), "height");
+      const double dpr = a.has("dpr") ? number(a.get("dpr"), "--dpr") : 0;
+      cdp(w, "Emulation.setDeviceMetricsOverride",
+          std::format(R"({{"width":{},"height":{},"deviceScaleFactor":{},"mobile":{}}})", width, height, dpr, a.has("mobile")));
+      return std::format("{}x{}{}{}", width, height, dpr ? std::format(" at {}x", fmt(dpr)) : "", a.has("mobile") ? " mobile" : "");
+    }
+    if (kind == "touch") {
+      need(1);
+      const bool on = v[0] == "on";
+      if (!on && !off) throw Error("emulate touch on|off");
+      cdp(w, "Emulation.setTouchEmulationEnabled", std::format(R"({{"enabled":{},"maxTouchPoints":1}})", on));
+      return on ? "on" : "";
+    }
+    if (kind == "useragent") {
+      need(1);
+      const std::string ua = off ? "" : join(v, 0);
+      cdp(w, "Emulation.setUserAgentOverride", std::format(R"({{"userAgent":{}}})", quote(ua)));
+      return ua;
+    }
+    throw Error(EMULATE_USAGE);
+  }
+
+  static std::string emulate(WebView* w, const Args& a) {
+    DevTools& d = dt(w);
+    if (!a.words.empty()) {
+      const std::string kind = a.words[0];
+      Args rest = a;
+      rest.words.erase(rest.words.begin());
+      if (kind == "reset") {
+        Args none = a;
+        none.words = {"none"};
+        none.options.clear();
+        Words kinds;  // a copy: turning one off may change another's entry
+        for (auto& [k, shown] : d.emulation) kinds.push_back(k);
+        for (auto& k : kinds) emulateOne(w, k, none);
+        d.emulation.clear();
+      } else {
+        std::string shown = emulateOne(w, kind, rest);
+        if (shown.empty()) d.emulation.erase(kind);
+        else d.emulation[kind] = shown;
+      }
+    }
+    if (d.emulation.empty()) return "no emulation";
+    std::string out;
+    for (auto& [kind, shown] : d.emulation) out += std::format("{}: {}\n", kind, shown);
+    return out;
+  }
+
+  ////////////////////////////////////////////////////////////////////////////////////////////////////////////////////
+  // The native window
+
+  static std::string placement(WebView* w) {
+    HWND h = w->hWnd;
+    if (!h) throw Error(std::format("window {} has no native window yet", w->id));
+    WINDOWPLACEMENT wp{sizeof(WINDOWPLACEMENT)};
+    GetWindowPlacement(h, &wp);
+    const RECT& r = wp.rcNormalPosition;
+    const UINT dpi = GetDpiForWindow(h);
+    MONITORINFOEXW m{};
+    m.cbSize = sizeof(m);
+    GetMonitorInfoW(MonitorFromWindow(h, MONITOR_DEFAULTTONEAREST), &m);
+    const char* state = IsIconic(h) ? "minimized" : IsZoomed(h) ? "maximized" : "normal";
+    return std::format("{} {},{} {}x{}{}{}\ndpi {} ({}%), on {}{}\n(physical px; x,y and the size are the normal placement's, as chrome.vista.placement's)",
+                       state, r.left, r.top, r.right - r.left, r.bottom - r.top, IsWindowVisible(h) ? "" : " hidden",
+                       GetForegroundWindow() == h ? " foreground" : "", dpi, dpi * 100 / 96, utf8(m.szDevice),
+                       m.dwFlags & MONITORINFOF_PRIMARY ? " (primary)" : "");
+  }
+
+  static std::string monitors() {
+    std::string out;
+    EnumDisplayMonitors(
+        nullptr, nullptr,
+        [](HMONITOR monitor, HDC, LPRECT, LPARAM data) -> BOOL {
+          MONITORINFOEXW m{};
+          m.cbSize = sizeof(m);
+          GetMonitorInfoW(monitor, &m);
+          UINT dpiX = 96, dpiY = 96;
+          GetDpiForMonitor(monitor, MDT_EFFECTIVE_DPI, &dpiX, &dpiY);
+          const RECT &r = m.rcMonitor, &wa = m.rcWork;
+          *reinterpret_cast<std::string*>(data) += std::format(
+              "{}{}  {},{} {}x{}  work area {},{} {}x{}  dpi {} ({}%)\n", utf8(m.szDevice), m.dwFlags & MONITORINFOF_PRIMARY ? " (primary)" : "",
+              r.left, r.top, r.right - r.left, r.bottom - r.top, wa.left, wa.top, wa.right - wa.left, wa.bottom - wa.top, dpiX, dpiX * 100 / 96);
+          return TRUE;
+        },
+        reinterpret_cast<LPARAM>(&out));
+    return out;
+  }
+
+  static constexpr const char* WINDOW_USAGE =
+      "usage: window [minimize|maximize|restore|focus|monitors | move <x> <y> | place <x> <y> <width> <height> [--maximized]]";
+
+  static std::string window(WebView* w, const Args& a) {
+    if (a.words.empty()) return placement(w);
+    const std::string what = a.words[0];
+    if (what == "monitors") return monitors();
+    if (what == "focus") {
+      HWND h = w->hWnd;
+      if (!h) throw Error(std::format("window {} has no native window yet", w->id));
+      if (IsIconic(h)) onUi(w, [h] { ShowWindow(h, SW_RESTORE); });
+      foreground(h);
+      return placement(w);
+    }
+    if (what == "minimize" || what == "maximize" || what == "restore") {
+      const int cmd = what == "minimize" ? SW_MINIMIZE : what == "maximize" ? SW_MAXIMIZE : SW_RESTORE;
+      // as the page's chrome.vista.minimize() & co. do: the placement reaches the page from WM_SIZE
+      onUi(w, [w, cmd] { ShowWindow(w->hWnd, cmd); });
+      return placement(w);
+    }
+    if (what == "move" || what == "place") {
+      const bool place = what == "place";
+      if (a.words.size() < (place ? 5u : 3u)) throw Error(WINDOW_USAGE);
+      Placement p = onUi(w, [w] {
+        WINDOWPLACEMENT wp{sizeof(WINDOWPLACEMENT)};
+        GetWindowPlacement(w->hWnd, &wp);
+        const RECT& r = wp.rcNormalPosition;
+        return Placement{r.left, r.top, r.right - r.left, r.bottom - r.top, IsZoomed(w->hWnd) != FALSE};
+      });
+      p.x = integer(a.words[1], "x");
+      p.y = integer(a.words[2], "y");
+      if (place) {
+        p.width = integer(a.words[3], "width");
+        p.height = integer(a.words[4], "height");
+        p.maximized = a.has("maximized");
+      }
+      // as the page's chrome.vista.setPlacement() does, telling the page
+      const bool applied = onUi(w, [w, p] {
+        if (!w->applyPlacement(p)) return false;
+        w->postPlacement();
+        return true;
+      });
+      if (!applied) throw Error("that placement is on no monitor - window monitors lists them");
+      return placement(w);
+    }
+    throw Error(WINDOW_USAGE);
+  }
+
+  ////////////////////////////////////////////////////////////////////////////////////////////////////////////////////
   // Events and traces
 
   static std::string listen(WebView* w, const Words& names) {
@@ -1455,6 +1752,16 @@ screenshot [file] [--full] [--on <el>] [--screen]
 console [--clear]                console messages, exceptions and navigations
 network [--filter s] [--clear]   the requests;  request <#n> [--full]  one, with its response body
 resize <width> <height>          the page's size, in CSS px
+window                           the native window: placement, state, DPI, monitor
+window minimize|maximize|restore|focus    window monitors
+window move <x> <y>              window place <x> <y> <w> <h> [--maximized]   (physical px, as chrome.vista's)
+emulate                          the overrides in force;  emulate reset  turns them all off
+emulate network offline|slow-3g|fast-3g|slow-4g|fast-4g|none   (or --latency ms --down kbps --up kbps)
+emulate cpu <slowdown>|none      emulate geolocation <lat> <lon> [accuracy]|none
+emulate media dark|light|reduce|print|screen|<feature>=<value> ...|none
+emulate timezone <id>|none       emulate locale <id>|none     emulate useragent <string>|none
+emulate viewport <w>x<h> [--dpr k] [--mobile]|none            emulate touch on|off
+emulate permission <name> granted|denied|prompt|none   e.g. notifications: no WebView2 prompt
 cdp <Domain.method> [json]       any DevTools protocol method
 events listen <Domain.event> ... buffers those events (the last 1000); enable their domain with cdp
 events [--filter s] [--full] [--clear]   the buffered events;  events stop [<Domain.event> ...]
@@ -1803,6 +2110,8 @@ std::string REPL::W::dispatch(const Words& words) {
     resize(w, integer(a.words[0], "width"), integer(a.words[1], "height"));
     return windows();
   }
+  if (cmd == "emulate") return emulate(w, args({"latency", "down", "up", "dpr"}));
+  if (cmd == "window") return window(w, args());
   if (cmd == "events") {
     auto a = args({"filter"});
     if (!a.words.empty() && a.words[0] == "listen") {
