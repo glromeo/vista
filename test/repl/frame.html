@@ -2,6 +2,7 @@
 <html>
 <head><meta charset="utf-8"><title>frame</title></head>
 <body>
-  <button id="inner" onclick="this.textContent = 'inner clicked'">inner</button>
+  <button id="inner" onclick="this.textContent = 'inner clicked'; console.log('inner click from', location.origin)">inner</button>
+  <input id="field" aria-label="field">
 </body>
 </html>

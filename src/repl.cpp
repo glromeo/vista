@@ -152,13 +152,30 @@ int integer(const std::string& s, const char* what) {
 
 struct Request {
   std::string id, method, url, type, mime, error;
+  std::string session;  // of the frame's process that sent it: where its body is asked for
   int status = 0;
   double size = -1;
   bool done = false;
 };
 
+// A DOM node: its backend id, in the DevTools session of its frame's process - "" the page's own; a
+// cross-site iframe runs in a process of its own, with a session of its own
+struct NodeRef {
+  int backend = 0;
+  std::string session;
+};
+
 struct DevTools {
   static constexpr size_t MAX_CONSOLE = 1000;
+
+  // The out-of-process frames, auto-attached (Target.setAutoAttach): each one's session, the session it
+  // was attached from (its parent frame's), its target id - which is its frame id - and URL
+  struct Frame {
+    std::string session, parent, targetId, url;
+  };
+  std::vector<Frame> frames;  // under the mutex
+  // Every frame's page script context, for `eval --frame`: frame id -> session, execution context id
+  std::map<std::string, std::pair<std::string, int>> contexts;  // under the mutex
   static constexpr size_t MAX_NETWORK = 1000;
 
   std::mutex mutex;  // the logs: written on the UI thread, read by the REPL's
@@ -179,11 +196,12 @@ struct DevTools {
   // An alert, confirm, prompt or beforeunload dialog the page is blocked on, until `dialog` answers it
   struct Dialog {
     std::string type, message, defaultPrompt;
+    std::string session;  // of the frame that opened it: where it's answered
   };
   std::optional<Dialog> dialog;
 
-  // the REPL's thread only, under the command lock: uid -> backend DOM node id
-  std::unordered_map<int, int> uids;
+  // the REPL's thread only, under the command lock: uid -> DOM node
+  std::unordered_map<int, NodeRef> uids;
   // and what `emulate` set, as it shows it - DevTools has no getters for overrides: kind -> shown
   std::map<std::string, std::string> emulation;
   std::map<std::string, std::string> mediaFeatures;  // name -> value; "media" for the media type
@@ -302,7 +320,8 @@ std::string where(const std::string& url, double line) {
   return std::format("  ({}:{})", url, fmt(line + 1));
 }
 
-void onEvent(DevTools& dt, const std::string& name, const Document& e) {
+// An event, from the page's session ("") or an out-of-process frame's
+void onEvent(DevTools& dt, const std::string& name, const Document& e, const std::string& session) {
   if (name.starts_with("Network.")) {
     std::lock_guard lock(dt.mutex);
     dt.lastRequest = steady_clock::now();
@@ -336,9 +355,33 @@ void onEvent(DevTools& dt, const std::string& name, const Document& e) {
     std::string url = str(entry, {"url"});
     dt.log(std::format("[{}] {}{}", str(entry, {"level"}), str(entry, {"text"}), url.empty() ? "" : "  (" + url + ")"));
   } else if (name == "Page.frameNavigated") {
-    if (!member(path(e, {"frame"}), "parentId")) dt.log("--- navigated to " + str(e, {"frame", "url"}));
+    // an out-of-process frame is the top frame of its session
+    if (session.empty() && !member(path(e, {"frame"}), "parentId")) dt.log("--- navigated to " + str(e, {"frame", "url"}));
+  } else if (name == "Runtime.executionContextCreated") {
+    const Value& c = path(e, {"context"});
+    if (!flag(c, {"auxData", "isDefault"})) return;
+    std::lock_guard lock(dt.mutex);
+    dt.contexts[str(c, {"auxData", "frameId"})] = {session, static_cast<int>(num(c, {"id"}))};
+  } else if (name == "Runtime.executionContextDestroyed" || name == "Runtime.executionContextsCleared") {
+    const int id = static_cast<int>(num(e, {"executionContextId"}, -1));
+    std::lock_guard lock(dt.mutex);
+    std::erase_if(dt.contexts, [&](auto& c) { return c.second.first == session && (id < 0 || c.second.second == id); });
+  } else if (name == "Target.attachedToTarget") {
+    if (str(e, {"targetInfo", "type"}) != "iframe") return;
+    std::lock_guard lock(dt.mutex);
+    dt.frames.push_back({str(e, {"sessionId"}), session, str(e, {"targetInfo", "targetId"}), str(e, {"targetInfo", "url"})});
+  } else if (name == "Target.detachedFromTarget") {
+    std::lock_guard lock(dt.mutex);
+    const std::string gone = str(e, {"sessionId"});
+    std::erase_if(dt.frames, [&](auto& f) { return f.session == gone; });
+    std::erase_if(dt.contexts, [&](auto& c) { return c.second.first == gone; });
+  } else if (name == "Target.targetInfoChanged") {
+    std::lock_guard lock(dt.mutex);
+    for (auto& f : dt.frames) {
+      if (f.targetId == str(e, {"targetInfo", "targetId"})) f.url = str(e, {"targetInfo", "url"});
+    }
   } else if (name == "Page.javascriptDialogOpening") {
-    DevTools::Dialog d{str(e, {"type"}), str(e, {"message"}), str(e, {"defaultPrompt"})};
+    DevTools::Dialog d{str(e, {"type"}), str(e, {"message"}), str(e, {"defaultPrompt"}), session};
     {
       std::lock_guard lock(dt.mutex);
       dt.dialog = d;
@@ -366,7 +409,7 @@ void onEvent(DevTools& dt, const std::string& name, const Document& e) {
       r->status = static_cast<int>(num(e, {"redirectResponse", "status"}));
       r->done = true;
     }
-    Request r{.id = str(e, {"requestId"}), .method = str(e, {"request", "method"}), .url = url, .type = str(e, {"type"})};
+    Request r{.id = str(e, {"requestId"}), .method = str(e, {"request", "method"}), .url = url, .type = str(e, {"type"}), .session = session};
     dt.network.emplace_back(++dt.requests, std::move(r));
     if (dt.network.size() > DevTools::MAX_NETWORK) dt.network.pop_front();
   } else if (name == "Network.responseReceived") {
@@ -434,6 +477,21 @@ void REPL::attach(const WebView* window) {
       "Runtime.consoleAPICalled", "Runtime.exceptionThrown", "Log.entryAdded", "Page.frameNavigated",
       "Page.javascriptDialogOpening", "Page.javascriptDialogClosed", "Tracing.dataCollected", "Tracing.tracingComplete",
       "Network.requestWillBeSent", "Network.responseReceived", "Network.loadingFinished", "Network.loadingFailed",
+      "Runtime.executionContextCreated", "Runtime.executionContextDestroyed", "Runtime.executionContextsCleared",
+      "Target.attachedToTarget", "Target.detachedFromTarget", "Target.targetInfoChanged",
+  };
+  // What the REPL needs of a session: the page's, or an out-of-process frame's once attached
+  auto prepare = [window](const std::string& session) {
+    auto view11 = window->view.try_query<ICoreWebView2_11>();
+    auto call = [&](const wchar_t* method, const wchar_t* params) {
+      if (session.empty()) window->view->CallDevToolsProtocolMethod(method, params, nullptr);
+      else if (view11) view11->CallDevToolsProtocolMethodForSession(wide(session).c_str(), method, params, nullptr);
+    };
+    for (const wchar_t* domain : {L"Runtime.enable", L"Log.enable", L"Network.enable", L"Page.enable"}) call(domain, L"{}");
+    // stacks through setTimeout, promises, events: `console <#n>` shows them
+    call(L"Runtime.setAsyncCallStackDepth", L"{\"maxDepth\":32}");
+    // its cross-site frames, as they come and go - each in a session of its own (flatten)
+    call(L"Target.setAutoAttach", L"{\"autoAttach\":true,\"waitForDebuggerOnStart\":false,\"flatten\":true}");
   };
   for (const char* event : events) {
     wil::com_ptr<ICoreWebView2DevToolsProtocolEventReceiver> receiver;
@@ -442,22 +500,26 @@ void REPL::attach(const WebView* window) {
     EventRegistrationToken token;
     receiver->add_DevToolsProtocolEventReceived(
         Callback<ICoreWebView2DevToolsProtocolEventReceivedEventHandler>(
-            [dt, name](ICoreWebView2*, ICoreWebView2DevToolsProtocolEventReceivedEventArgs* args) -> HRESULT {
-              wil::unique_cotaskmem_string json;
+            [dt, name, prepare](ICoreWebView2*, ICoreWebView2DevToolsProtocolEventReceivedEventArgs* args) -> HRESULT {
+              wil::unique_cotaskmem_string json, id;
+              std::string session;
+              if (auto args2 = wil::com_ptr<ICoreWebView2DevToolsProtocolEventReceivedEventArgs>(args)
+                                   .try_query<ICoreWebView2DevToolsProtocolEventReceivedEventArgs2>();
+                  args2 && SUCCEEDED(args2->get_SessionId(&id)) && id) {
+                session = utf8(id.get());
+              }
               if (SUCCEEDED(args->get_ParameterObjectAsJson(&json))) {
                 Document e;
-                if (!e.Parse(utf8(json.get()).c_str()).HasParseError()) onEvent(*dt, name, e);
+                if (e.Parse(utf8(json.get()).c_str()).HasParseError()) return S_OK;
+                onEvent(*dt, name, e, session);
+                if (name == "Target.attachedToTarget" && str(e, {"targetInfo", "type"}) == "iframe") prepare(str(e, {"sessionId"}));
               }
               return S_OK;
             }).Get(),
         &token);
     dt->receivers.push_back(std::move(receiver));
   }
-  for (const wchar_t* domain : {L"Runtime.enable", L"Log.enable", L"Network.enable", L"Page.enable"}) {
-    view->CallDevToolsProtocolMethod(domain, L"{}", nullptr);
-  }
-  // stacks through setTimeout, promises, events: `console <#n>` shows them
-  view->CallDevToolsProtocolMethod(L"Runtime.setAsyncCallStackDepth", L"{\"maxDepth\":32}", nullptr);
+  prepare("");
   if (auto view4 = view.try_query<ICoreWebView2_4>()) {
     DevTools* d = dt.get();  // the handlers run while the view lives, which the window's DevTools outlive
     EventRegistrationToken starting;
@@ -696,18 +758,21 @@ struct REPL::W {
     }
   };
 
-  // A DevTools protocol method, through WebView2: no remote debugging port
-  static Document cdp(WebView* w, const std::string& method, const std::string& params = "{}", int timeoutMs = TIMEOUT_MS) {
+  // A DevTools protocol method, through WebView2: no remote debugging port. In `session`, an
+  // out-of-process frame's, or the page's
+  static Document cdp(WebView* w, const std::string& method, const std::string& params = "{}", int timeoutMs = TIMEOUT_MS,
+                      const std::string& session = "") {
     auto reply = std::make_shared<Reply>();
     auto f = reply->promise.get_future();
-    w->post([w, reply, m = wide(method), ps = wide(params)] {
+    w->post([w, reply, m = wide(method), ps = wide(params), s = wide(session)] {
       if (!w->view) return reply->set(E_ABORT, R"({"message":"window closed"})");
-      HRESULT hr = w->view->CallDevToolsProtocolMethod(
-          m.c_str(), ps.c_str(),
-          Callback<ICoreWebView2CallDevToolsProtocolMethodCompletedHandler>([reply](HRESULT hr, LPCWSTR json) -> HRESULT {
-            reply->set(hr, json ? utf8(json) : "");
-            return S_OK;
-          }).Get());
+      auto done = Callback<ICoreWebView2CallDevToolsProtocolMethodCompletedHandler>([reply](HRESULT hr, LPCWSTR json) -> HRESULT {
+        reply->set(hr, json ? utf8(json) : "");
+        return S_OK;
+      });
+      HRESULT hr = E_NOINTERFACE;
+      if (s.empty()) hr = w->view->CallDevToolsProtocolMethod(m.c_str(), ps.c_str(), done.Get());
+      else if (auto view11 = w->view.try_query<ICoreWebView2_11>()) hr = view11->CallDevToolsProtocolMethodForSession(s.c_str(), m.c_str(), ps.c_str(), done.Get());
       if (FAILED(hr)) reply->set(hr, "");
     });
     // a dialog blocks the page, and with it most methods: they'd time out
@@ -740,24 +805,33 @@ struct REPL::W {
     }
   }
 
-  // In the page's main frame, as the DevTools console runs it: top-level await, user activation
-  static Document evaluate(WebView* w, const std::string& expression, bool byValue = true, int timeoutMs = TIMEOUT_MS) {
+  // A frame's page script context: its session, its execution context id; none - the page's main frame
+  struct Context {
+    std::string session;
+    int id = 0;
+  };
+
+  // In the page's main frame - or `in` a frame's context - as the DevTools console runs it: top-level
+  // await, user activation
+  static Document evaluate(WebView* w, const std::string& expression, bool byValue = true, int timeoutMs = TIMEOUT_MS,
+                           const Context* in = nullptr) {
     auto d = cdp(w, "Runtime.evaluate",
-                 std::format(R"({{"expression":{},"awaitPromise":true,"returnByValue":{},"userGesture":true,"replMode":true}})",
-                             quote(expression), byValue),
-                 timeoutMs);
+                 std::format(R"({{"expression":{},"awaitPromise":true,"returnByValue":{},"userGesture":true,"replMode":true{}}})",
+                             quote(expression), byValue, in ? std::format(R"(,"contextId":{})", in->id) : ""),
+                 timeoutMs, in ? in->session : "");
     throwIfException(d);
     return d;
   }
 
   // `fn` called with the element as its first argument; `args`, JSON CallArguments, after it
-  static Document callOn(WebView* w, int backend, const std::string& fn, const std::string& args = "", bool byValue = true) {
-    auto node = cdp(w, "DOM.resolveNode", std::format(R"({{"backendNodeId":{}}})", backend));
-    std::string objectId = str(node, {"object", "objectId"});
+  static Document callOn(WebView* w, const NodeRef& node, const std::string& fn, const std::string& args = "", bool byValue = true) {
+    auto resolved = cdp(w, "DOM.resolveNode", std::format(R"({{"backendNodeId":{}}})", node.backend), TIMEOUT_MS, node.session);
+    std::string objectId = str(resolved, {"object", "objectId"});
     if (objectId.empty()) throw Error("the element is gone - take a snapshot again");
     auto d = cdp(w, "Runtime.callFunctionOn",
                  std::format(R"({{"objectId":{},"functionDeclaration":{},"arguments":[{{"objectId":{}}}{}],"returnByValue":{},"awaitPromise":true,"userGesture":true}})",
-                             quote(objectId), quote(fn), quote(objectId), args.empty() ? "" : "," + args, byValue));
+                             quote(objectId), quote(fn), quote(objectId), args.empty() ? "" : "," + args, byValue),
+                 TIMEOUT_MS, node.session);
     throwIfException(d);
     return d;
   }
@@ -782,11 +856,11 @@ struct REPL::W {
     return std::nullopt;
   }
 
-  static int backendOf(WebView* w, const std::string& target) {
+  static NodeRef nodeOf(WebView* w, const std::string& target) {
     if (isInteger(target)) {
       auto& uids = dt(w).uids;
       auto it = uids.find(std::stoi(target));
-      if (it == uids.end() || !it->second) throw Error(std::format("no element has uid {} - take a snapshot", target));
+      if (it == uids.end() || !it->second.backend) throw Error(std::format("no element has uid {} - take a snapshot", target));
       return it->second;
     }
     // a selector, in the page or in a same-origin frame in it
@@ -801,15 +875,69 @@ struct REPL::W {
     std::string objectId = str(d, {"result", "objectId"});
     if (objectId.empty()) throw Error("no element matches " + target);
     auto node = cdp(w, "DOM.describeNode", std::format(R"({{"objectId":{}}})", quote(objectId)));
-    return static_cast<int>(num(node, {"node", "backendNodeId"}));
+    return {static_cast<int>(num(node, {"node", "backendNodeId"})), ""};
+  }
+
+  // The <iframe>s and <frame>s of a session's document - same-process frames' and shadow roots'
+  // included: frame id -> the element's backend id
+  static std::unordered_map<std::string, int> frameOwners(WebView* w, const std::string& session) {
+    auto d = cdp(w, "DOM.getDocument", R"({"depth":-1,"pierce":true})", 30000, session);
+    std::unordered_map<std::string, int> owners;
+    auto walk = [&](auto& self, const Value& node) -> void {
+      // a frame's own <html> carries its frameId too
+      const std::string name = str(node, {"nodeName"});
+      if (auto frame = str(node, {"frameId"}); !frame.empty() && (name == "IFRAME" || name == "FRAME")) {
+        owners[frame] = static_cast<int>(num(node, {"backendNodeId"}));
+      }
+      for (const char* key : {"children", "shadowRoots"}) {
+        if (const Value* kids = member(node, key); kids && kids->IsArray()) {
+          for (auto& kid : kids->GetArray()) self(self, kid);
+        }
+      }
+      if (const Value* doc = member(node, "contentDocument")) self(self, *doc);
+    };
+    walk(walk, path(d, {"root"}));
+    return owners;
+  }
+
+  static std::optional<DevTools::Frame> frameOf(WebView* w, const std::string& session) {
+    DevTools& d = dt(w);
+    std::lock_guard lock(d.mutex);
+    for (auto& f : d.frames) {
+      if (f.session == session) return f;
+    }
+    return std::nullopt;
+  }
+
+  // Where an out-of-process frame's viewport is in the page's, in CSS px, scrolling its <iframe> into
+  // view: what its session's coordinates are offset by. {0, 0} for the page's own session
+  static Point offsetOf(WebView* w, const std::string& session) {
+    if (session.empty()) return {0, 0};
+    auto frame = frameOf(w, session);
+    if (!frame) throw Error("the element's frame is gone - take a snapshot again");
+    auto owners = frameOwners(w, frame->parent);
+    auto owner = owners.find(frame->targetId);
+    if (owner == owners.end()) throw Error("the element's frame is gone - take a snapshot again");
+    const Point base = offsetOf(w, frame->parent);
+    try {
+      cdp(w, "DOM.scrollIntoViewIfNeeded", std::format(R"({{"backendNodeId":{}}})", owner->second), TIMEOUT_MS, frame->parent);
+    } catch (const Error&) {
+    }
+    auto box = cdp(w, "DOM.getBoxModel", std::format(R"({{"backendNodeId":{}}})", owner->second), TIMEOUT_MS, frame->parent);
+    const Value& content = path(box, {"model", "content"});
+    if (!content.IsArray() || content.Size() < 2 || !content[0].IsNumber() || !content[1].IsNumber()) {
+      throw Error("the element's frame is not rendered");
+    }
+    return {base.x + content[0].GetDouble(), base.y + content[1].GetDouble()};
   }
 
   // The offset from the main frame's viewport of the frame a node is in: what a box measured in the
   // page needs (DOM.getContentQuads already reports one in the main frame's viewport)
-  static Point frameOffset(WebView* w, int backend) {
+  static Point frameOffset(WebView* w, const NodeRef& node) {
     Point offset{0, 0};
-    // the <iframe>s the element is in, innermost first, as boxes in their own frames
-    auto d = callOn(w, backend,
+    // the <iframe>s the element is in, innermost first, as boxes in their own frames - up to its
+    // process' top frame, or a cross-origin one (frameElement is null across origins)
+    auto d = callOn(w, node,
                     "el => { const boxes = []; let win = el.ownerDocument.defaultView;"
                     "  while (win && win.frameElement) {"
                     "    const f = win.frameElement, r = f.getBoundingClientRect(), s = getComputedStyle(f);"
@@ -832,19 +960,21 @@ struct REPL::W {
     double left, top, right, bottom;
   };
 
-  // Scrolled into view; in CSS px of the main frame's viewport
-  static Box boxOf(WebView* w, int backend, const std::string& target) {
+  // Scrolled into view; in CSS px of the main frame's viewport. Quads come in the viewport of the
+  // node's process' top frame: the page's, or an out-of-process frame's, offset by where it is
+  static Box boxOf(WebView* w, const NodeRef& node, const std::string& target) {
+    const Point base = offsetOf(w, node.session);
     try {
-      cdp(w, "DOM.scrollIntoViewIfNeeded", std::format(R"({{"backendNodeId":{}}})", backend));
+      cdp(w, "DOM.scrollIntoViewIfNeeded", std::format(R"({{"backendNodeId":{}}})", node.backend), TIMEOUT_MS, node.session);
     } catch (const Error&) {
     }
     Document d;
     try {
-      d = cdp(w, "DOM.getContentQuads", std::format(R"({{"backendNodeId":{}}})", backend));
+      d = cdp(w, "DOM.getContentQuads", std::format(R"({{"backendNodeId":{}}})", node.backend), TIMEOUT_MS, node.session);
     } catch (const Error&) {
       // a text node - a snapshot's StaticText - has no quads of its own: its range's box, from the
       // page, in its frame
-      auto r = callOn(w, backend,
+      auto r = callOn(w, node,
                       "n => { const el = n.nodeType === 1 ? n : n.parentElement; el?.scrollIntoView({block: 'nearest'});"
                       "  const range = n.ownerDocument.createRange(); range.selectNodeContents(n);"
                       "  const b = n.nodeType === 1 ? n.getBoundingClientRect() : range.getBoundingClientRect();"
@@ -854,7 +984,8 @@ struct REPL::W {
           b[2].GetDouble() <= b[0].GetDouble()) {
         throw Error(target + " is not rendered");
       }
-      Point offset = frameOffset(w, backend);
+      Point offset = frameOffset(w, node);
+      offset = {offset.x + base.x, offset.y + base.y};
       return {b[0].GetDouble() + offset.x, b[1].GetDouble() + offset.y, b[2].GetDouble() + offset.x, b[3].GetDouble() + offset.y};
     }
     const Value& quads = path(d, {"quads"});
@@ -867,12 +998,12 @@ struct REPL::W {
       double x = quads[0][i].GetDouble(), y = quads[0][i + 1].GetDouble();
       box = {std::min(box.left, x), std::min(box.top, y), std::max(box.right, x), std::max(box.bottom, y)};
     }
-    return box;
+    return {box.left + base.x, box.top + base.y, box.right + base.x, box.bottom + base.y};
   }
 
   static Point pointOf(WebView* w, const std::string& target) {
     if (auto p = parsePoint(target)) return *p;
-    Box b = boxOf(w, backendOf(w, target), target);
+    Box b = boxOf(w, nodeOf(w, target), target);
     return {(b.left + b.right) / 2, (b.top + b.bottom) / 2};
   }
 
@@ -1030,13 +1161,16 @@ struct REPL::W {
   };
 
   struct AxTree {
-    std::string root;
+    std::string root, session;
     std::unordered_map<std::string, AxNode> nodes;
   };
 
-  static AxTree axTree(WebView* w, const std::string& frameId) {
-    auto d = cdp(w, "Accessibility.getFullAXTree", frameId.empty() ? "{}" : std::format(R"({{"frameId":{}}})", quote(frameId)), 30000);
+  // A frame's accessibility tree: by its id, or the top frame of `session` - the page's, or an
+  // out-of-process frame's
+  static AxTree axTree(WebView* w, const std::string& frameId, const std::string& session = "") {
+    auto d = cdp(w, "Accessibility.getFullAXTree", frameId.empty() ? "{}" : std::format(R"({{"frameId":{}}})", quote(frameId)), 30000, session);
     AxTree t;
+    t.session = session;
     const Value& nodes = path(d, {"nodes"});
     if (!nodes.IsArray()) return t;
     static const std::set<std::string> flags = {"focused", "disabled", "expanded", "selected", "required",
@@ -1084,8 +1218,8 @@ struct REPL::W {
 
   struct Snapshot {
     std::vector<AxTree> trees;
-    std::unordered_map<int, size_t> frames;  // the backend id of an <iframe> -> the tree of its document
-    std::unordered_map<int, int> uids;
+    std::map<std::pair<std::string, int>, size_t> frames;  // an <iframe>, by session and backend id -> its document's tree
+    std::unordered_map<int, NodeRef> uids;
     std::string out;
     int count = 0;
   };
@@ -1100,7 +1234,7 @@ struct REPL::W {
                       !(n.role == "StaticText" && (n.name == parentName || n.name.empty()));
     if (show) {
       const int uid = ++s.count;
-      s.uids[uid] = n.backend;
+      s.uids[uid] = {n.backend, t.session};
       const std::string name = n.name.size() > 300 ? n.name.substr(0, 300) + "..." : n.name;
       s.out += std::string(depth * 2, ' ') + std::format("[{}] {}", uid, n.role);
       if (!name.empty()) s.out += " " + quote(name);
@@ -1108,7 +1242,7 @@ struct REPL::W {
       s.out += "\n";
     }
     for (auto& kid : n.kids) print(s, t, kid, show ? depth + 1 : depth, show ? n.name : parentName);
-    if (auto f = s.frames.find(n.backend); n.backend && f != s.frames.end()) {
+    if (auto f = s.frames.find({t.session, n.backend}); n.backend && f != s.frames.end()) {
       const AxTree& frame = s.trees[f->second];
       print(s, frame, frame.root, show ? depth + 1 : depth, "");
     }
@@ -1123,23 +1257,134 @@ struct REPL::W {
     }
   }
 
+  // The page's tree with every frame's nested in place, under its <iframe>: same-process frames from the
+  // page's session, out-of-process ones from their own, each with the frames in its process
   static std::string snapshot(WebView* w) {
     Snapshot s;
-    s.trees.push_back(axTree(w, ""));
-    std::vector<std::string> frames;
-    childFrames(path(cdp(w, "Page.getFrameTree"), {"frameTree"}), frames);
-    for (auto& id : frames) {
+    std::vector<DevTools::Frame> remote;
+    {
+      DevTools& d = dt(w);
+      std::lock_guard lock(d.mutex);
+      remote = d.frames;
+    }
+    std::map<std::string, std::unordered_map<std::string, int>> owners;  // by session
+    auto ownersIn = [&](const std::string& session) -> auto& {
+      if (!owners.contains(session)) owners[session] = frameOwners(w, session);
+      return owners[session];
+    };
+    // a session's top frame, then the frames in its process
+    auto add = [&](const std::string& session, const DevTools::Frame* frame) {
+      AxTree top = axTree(w, "", session);
+      if (frame) {
+        auto& in = ownersIn(frame->parent);
+        auto owner = in.find(frame->targetId);
+        if (owner == in.end()) return;  // gone meanwhile
+        s.frames[{frame->parent, owner->second}] = s.trees.size();
+      }
+      s.trees.push_back(std::move(top));
+      std::vector<std::string> ids;
+      childFrames(path(cdp(w, "Page.getFrameTree", "{}", TIMEOUT_MS, session), {"frameTree"}), ids);
+      for (auto& id : ids) {
+        auto& in = ownersIn(session);
+        auto owner = in.find(id);
+        if (owner == in.end()) continue;
+        try {
+          AxTree t = axTree(w, id, session);
+          s.frames[{session, owner->second}] = s.trees.size();
+          s.trees.push_back(std::move(t));
+        } catch (const Error&) {
+        }
+      }
+    };
+    add("", nullptr);
+    for (auto& f : remote) {
       try {
-        auto owner = cdp(w, "DOM.getFrameOwner", std::format(R"({{"frameId":{}}})", quote(id)));
-        s.trees.push_back(axTree(w, id));
-        s.frames[static_cast<int>(num(owner, {"backendNodeId"}))] = s.trees.size() - 1;
+        add(f.session, &f);
       } catch (const Error&) {
-        // a cross-origin frame, in a process of its own
+        // detached meanwhile
       }
     }
     print(s, s.trees[0], s.trees[0].root, 0, "");
     dt(w).uids = std::move(s.uids);
     return s.out.empty() ? "(empty)" : s.out;
+  }
+
+  ////////////////////////////////////////////////////////////////////////////////////////////////////////////////////
+  // Frames
+
+  struct FrameInfo {
+    std::string id, url, origin, session;
+    int depth;
+    bool remote;  // the top frame of an out-of-process session
+  };
+
+  // Every frame: the page's, those in its process, then each out-of-process frame with those in its
+  static std::vector<FrameInfo> frames(WebView* w) {
+    std::vector<FrameInfo> out;
+    std::vector<DevTools::Frame> remote;
+    {
+      DevTools& d = dt(w);
+      std::lock_guard lock(d.mutex);
+      remote = d.frames;
+    }
+    auto depthOf = [&](auto& self, const std::string& session) -> int {
+      if (session.empty()) return 0;
+      for (auto& f : remote) {
+        if (f.session == session) return 1 + self(self, f.parent);
+      }
+      return 1;
+    };
+    auto walk = [&](auto& self, const Value& tree, const std::string& session, int depth, bool top) -> void {
+      const Value& f = path(tree, {"frame"});
+      out.push_back({str(f, {"id"}), str(f, {"url"}), str(f, {"securityOrigin"}), session, depth, top && !session.empty()});
+      if (const Value* kids = member(tree, "childFrames"); kids && kids->IsArray()) {
+        for (auto& kid : kids->GetArray()) self(self, kid, session, depth + 1, false);
+      }
+    };
+    walk(walk, path(cdp(w, "Page.getFrameTree"), {"frameTree"}), "", 0, true);
+    for (auto& f : remote) {
+      try {
+        walk(walk, path(cdp(w, "Page.getFrameTree", "{}", TIMEOUT_MS, f.session), {"frameTree"}), f.session, depthOf(depthOf, f.session), true);
+      } catch (const Error&) {
+      }
+    }
+    return out;
+  }
+
+  static std::string listFrames(WebView* w) {
+    auto all = frames(w);
+    std::string out;
+    for (size_t i = 0; i < all.size(); i++) {
+      const auto& f = all[i];
+      const bool crossOrigin = i > 0 && f.origin != all[0].origin;
+      out += std::format("{}{} {}{}{}\n", std::string(f.depth * 2, ' '), i + 1, f.url, crossOrigin ? "  cross-origin" : "",
+                         f.remote ? ", in a process of its own" : "");
+    }
+    return out;
+  }
+
+  // A frame, by its number in `frames` or a part of its URL: its page script context
+  static Context contextOf(WebView* w, const std::string& which) {
+    auto all = frames(w);
+    const FrameInfo* f = nullptr;
+    if (isInteger(which)) {
+      const int n = std::stoi(which);
+      if (n < 1 || n > static_cast<int>(all.size())) throw Error(std::format("no frame {} - frames lists them", which));
+      f = &all[n - 1];
+    } else {
+      for (auto& candidate : all) {
+        if (candidate.url.find(which) != std::string::npos) {
+          f = &candidate;
+          break;
+        }
+      }
+      if (!f) throw Error("no frame's URL has " + which + " - frames lists them");
+    }
+    DevTools& d = dt(w);
+    std::lock_guard lock(d.mutex);
+    auto c = d.contexts.find(f->id);
+    if (c == d.contexts.end()) throw Error("frame " + f->url + " has no script context yet");
+    return {c->second.first, c->second.second};
   }
 
   ////////////////////////////////////////////////////////////////////////////////////////////////////////////////////
@@ -1376,7 +1621,7 @@ struct REPL::W {
     std::string out = std::format("{} {}\nstatus: {}\ntype: {} {}\n", r.method, r.url,
                                   r.error.empty() ? std::to_string(r.status) : r.error, r.type, r.mime);
     try {
-      auto body = cdp(w, "Network.getResponseBody", std::format(R"({{"requestId":{}}})", quote(r.id)));
+      auto body = cdp(w, "Network.getResponseBody", std::format(R"({{"requestId":{}}})", quote(r.id)), TIMEOUT_MS, r.session);
       const std::string text = str(body, {"body"});
       if (flag(body, {"base64Encoded"})) {
         out += std::format("body: {} bytes of base64\n", text.size());
@@ -1934,7 +2179,7 @@ emulate reset                               all of them off)";
   // A field's value, as a user would set it: typed into a text field (its text replaced), picked in a
   // <select>, clicked to the state asked for in a checkbox or radio button (true/on/yes/1 or not)
   static std::string fill(WebView* w, const std::string& target, const std::string& text) {
-    auto d = callOn(w, backendOf(w, target),
+    auto d = callOn(w, nodeOf(w, target),
                     "function (el, text) {"
                     "  if (el.tagName === 'SELECT') {"
                     "    const o = [...el.options].find(o => o.label === text || o.value === text || o.textContent.trim() === text);"
@@ -2065,8 +2310,10 @@ navigate <url> | back | forward | reload    and waits for the page to load
 
 eval [--on <el>] <code>          script in the page, as the DevTools console runs it (top-level await,
                                  user activation); prints the result as JSON. With --on, <code> is a
-                                 function, called with the element
-snapshot                         the accessibility tree, with a [uid] per node: what <el> takes
+                                 function, called with the element; with --frame <n|url part>, in that frame
+snapshot                         the accessibility tree, with a [uid] per node: what <el> takes. Every
+                                 frame's nested in place, cross-origin and out-of-process ones included
+frames                           the frames, numbered: what --frame takes
 click <el> [--double] [--right]  hover <el>   scroll <el> <dy> [dx]   drag <el> <el>
 fill <el> <text>                 replaces a field's text, picks a <select>'s option, or checks a checkbox
                                  or radio button (true/false)
@@ -2079,7 +2326,7 @@ type <text>                      inserts text where the focus is
 press <key> [count]              Enter, Tab, Escape, ArrowDown, a, Control+A, Shift+Tab, ...
 wait [--gone] [--timeout ms] <text>   until the text is in the page (or gone from it), iframes included
 wait [--gone] --selector <css>   until an element matching it is visible (or none is)
-wait [--gone] --js <expression>  until the expression is truthy (or falsy)
+wait [--gone] --js <expression>  until the expression is truthy (or falsy); --frame <f> evaluates it there
 wait --idle [--quiet ms]         until no request is pending, nor started or ended for 500 ms
 dialog [accept [text] | dismiss] the alert, confirm, prompt or beforeunload dialog the page is blocked
                                  on - other commands on the page fail while one is open
@@ -2227,13 +2474,15 @@ std::string REPL::W::dispatch(const Words& words) {
     return loaded(w);
   }
   if (cmd == "eval" || cmd == "js") {
-    auto a = textArgs({"on", "timeout"});
+    auto a = textArgs({"on", "timeout", "frame"});
     const std::string code = join(a.words, 0);
-    if (code.empty()) throw Error("usage: eval [--on <element>] <code>");
-    if (a.has("on")) return show(path(callOn(w, backendOf(w, a.get("on")), code), {"result"}));
-    return show(path(evaluate(w, code, true, a.number("timeout", TIMEOUT_MS)), {"result"}));
+    if (code.empty()) throw Error("usage: eval [--on <element> | --frame <frame>] <code>");
+    if (a.has("on")) return show(path(callOn(w, nodeOf(w, a.get("on")), code), {"result"}));
+    const auto in = a.has("frame") ? std::optional(contextOf(w, a.get("frame"))) : std::nullopt;
+    return show(path(evaluate(w, code, true, a.number("timeout", TIMEOUT_MS), in ? &*in : nullptr), {"result"}));
   }
   if (cmd == "snapshot" || cmd == "snap") return snapshot(w);
+  if (cmd == "frames") return listFrames(w);
   if (cmd == "click") {
     auto a = args();
     if (a.words.empty()) throw Error("usage: click <element> [--double] [--right] [--native]");
@@ -2359,7 +2608,7 @@ std::string REPL::W::dispatch(const Words& words) {
       const double pageX = num(metrics, {"cssVisualViewport", "pageX"}), pageY = num(metrics, {"cssVisualViewport", "pageY"});
       Box b{0, 0, num(metrics, {"cssContentSize", "width"}), num(metrics, {"cssContentSize", "height"})};
       if (a.has("on")) {
-        b = boxOf(w, backendOf(w, a.get("on")), a.get("on"));
+        b = boxOf(w, nodeOf(w, a.get("on")), a.get("on"));
         b = {b.left + pageX, b.top + pageY, b.right + pageX, b.bottom + pageY};
       }
       params = std::format(R"({{"format":"png","captureBeyondViewport":{},"clip":{{"x":{},"y":{},"width":{},"height":{},"scale":1}}}})",
@@ -2372,8 +2621,9 @@ std::string REPL::W::dispatch(const Words& words) {
   if (cmd == "network") return network(w, args({"filter"}));
   if (cmd == "request") return request(w, args());
   if (cmd == "wait") {
-    auto a = textArgs({"timeout", "selector", "quiet"});
+    auto a = textArgs({"timeout", "selector", "quiet", "frame"});
     const bool gone = a.has("gone");
+    const auto in = a.has("frame") ? std::optional(contextOf(w, a.get("frame"))) : std::nullopt;
     const int timeout = a.number("timeout", 10000);
     const auto until = steady_clock::now() + milliseconds(timeout);
     if (a.has("idle")) return waitIdle(w, a.number("quiet", 500), timeout);
@@ -2402,7 +2652,7 @@ std::string REPL::W::dispatch(const Words& words) {
     std::string failure;
     for (;;) {
       try {
-        const bool found = truthy(path(evaluate(w, probe, false), {"result"}));
+        const bool found = truthy(path(evaluate(w, probe, false, TIMEOUT_MS, in ? &*in : nullptr), {"result"}));
         failure.clear();
         if (found != gone) return gone ? "gone" : "found";
       } catch (const Error& e) {
@@ -2430,7 +2680,8 @@ std::string REPL::W::dispatch(const Words& words) {
     if (!d) throw Error("no dialog is open");
     // a prompt accepted with no text answers its default, as its OK button would
     const std::string text = a.words.size() > 1 ? join(a.words, 1) : d->defaultPrompt;
-    cdp(w, "Page.handleJavaScriptDialog", std::format(R"({{"accept":{},"promptText":{}}})", answer == "accept", quote(text)));
+    cdp(w, "Page.handleJavaScriptDialog", std::format(R"({{"accept":{},"promptText":{}}})", answer == "accept", quote(text)),
+        TIMEOUT_MS, d->session);
     {
       // before Page.javascriptDialogClosed arrives, so that the next command doesn't find it open
       std::lock_guard lock(dt(w).mutex);
@@ -2448,7 +2699,8 @@ std::string REPL::W::dispatch(const Words& words) {
       if (!std::filesystem::is_regular_file(p)) throw Error("no file " + a.words[i]);
       files += (files.empty() ? "" : ",") + quote(a.words[i]);
     }
-    cdp(w, "DOM.setFileInputFiles", std::format(R"({{"files":[{}],"backendNodeId":{}}})", files, backendOf(w, a.words[0])));
+    const NodeRef input = nodeOf(w, a.words[0]);
+    cdp(w, "DOM.setFileInputFiles", std::format(R"({{"files":[{}],"backendNodeId":{}}})", files, input.backend), TIMEOUT_MS, input.session);
     return std::format("{} file{} set", a.words.size() - 1, a.words.size() > 2 ? "s" : "");
   }
   if (cmd == "resize") {

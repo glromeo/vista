@@ -14,9 +14,11 @@ V=("$BIN/vistactl.exe" -n repl-test)
 
 "$BIN/test_main.exe" --repl=repl-test "$ROOT" index.html >"$TMP/app.log" 2>&1 &
 APP=$!
+SERVERS=()
 cleanup() {
   "${V[@]}" --wait 1 quit >/dev/null 2>&1
   wait "$APP" 2>/dev/null
+  for s in "${SERVERS[@]}"; do kill "$s" 2>/dev/null; done
   rm -rf "$TMP"
 }
 trap cleanup EXIT
@@ -236,6 +238,46 @@ ok "@N targets a window" '"frame"' @2 eval 'document.title'
 ok "close" "closing window 2" @2 close
 "${V[@]}" sleep 500 >/dev/null
 fails "...it's gone" "no window 2" @2 eval 1
+
+# --- cross-origin frames: test/repl served on two ports, so that cross.html's frames are cross-origin -
+# one same-site, in the page's process, the other cross-site, in a process of its own. Needs Python
+PY=$(command -v python || command -v python3)
+if [[ -n $PY ]] && command -v curl >/dev/null; then
+  for port in 18431 18432; do
+    "$PY" -m http.server $port --bind 127.0.0.1 --directory "$ROOT" >/dev/null 2>&1 &
+    SERVERS+=($!)
+  done
+  for _ in $(seq 50); do
+    curl -s -o /dev/null http://127.0.0.1:18432/frame.html && curl -s -o /dev/null http://127.0.0.1:18431/frame.html && break
+    sleep 0.1
+  done
+  ok "a page with cross-origin frames" "cross.html" navigate 'http://127.0.0.1:18431/cross.html?port=18432'
+  "${V[@]}" sleep 300 >/dev/null
+  ok "frames" "3 https://web.local/frame.html  cross-origin, in a process of its own" frames
+  ok "...the same-site one" "2 http://127.0.0.1:18432/frame.html  cross-origin" frames
+  snap=$("${V[@]}" snapshot)
+  report "snapshot nests both" "$([[ $(grep -c 'button "inner"' <<<"$snap") == 2 ]] && echo 1)" "$snap" 'button "inner" twice'
+  same=$(grep 'button "inner"' <<<"$snap" | head -1 | sed -E 's/.*\[([0-9]+)\].*/\1/')
+  cross=$(grep 'button "inner"' <<<"$snap" | tail -1 | sed -E 's/.*\[([0-9]+)\].*/\1/')
+  crossField=$(grep 'textbox "field"' <<<"$snap" | tail -1 | sed -E 's/.*\[([0-9]+)\].*/\1/')
+  ok "click in the same-site frame" clicked click "$same"
+  ok "...eval --frame <n>" '"inner clicked"' eval --frame 2 'document.querySelector("#inner").textContent'
+  ok "click in the out-of-process frame" clicked click "$cross"
+  ok "...eval --frame <url part>" '"inner clicked"' eval --frame web.local 'document.querySelector("#inner").textContent'
+  ok "...its console message" "inner click from https://web.local" console
+  ok "fill in the out-of-process frame" filled fill "$crossField" 'far away'
+  ok "...the field" '"far away"' eval --frame 3 'document.querySelector("#field").value'
+  ok "eval --on an element there" '"field"' eval --on "$crossField" 'el => el.id'
+  ok "screenshot --on an element there" "$WTMP" screenshot --on "$cross" "$TMP/cross.png"
+  ok "wait --frame --js" found wait --frame 3 --js 'document.querySelector("#field").value === "far away"'
+  ok "a dialog there" "opened a confirm" eval --frame 3 'confirm("from afar")'
+  ok "...answered there" accepted dialog accept
+  ok "...unblocked" 2 eval 1+1
+  fails "eval --frame, no such frame" "no frame 9" eval --frame 9 1
+  "${V[@]}" back >/dev/null
+else
+  echo "(cross-origin frames skipped: no python or curl)"
+fi
 
 # --- the rest
 ok "cdp" '"result"' cdp Runtime.evaluate '{"expression": "6 * 7"}'

@@ -129,7 +129,7 @@ std::vector<std::string> parse(const std::string& line) {
     split(line, at, words, SIZE_MAX);
     return words;
   }
-  // its options first: --on <el>, --timeout <ms>, --selector <css>, --quiet <ms>, --gone, --js
+  // its options first: --on <el>, --timeout <ms>, --selector <css>, --quiet <ms>, --frame <f>, --gone, --js
   for (;;) {
     size_t before = at;
     std::vector<std::string> next;
@@ -139,7 +139,7 @@ std::vector<std::string> parse(const std::string& line) {
       break;
     }
     words.push_back(next[0]);
-    if (next[0] == "--on" || next[0] == "--timeout" || next[0] == "--selector" || next[0] == "--quiet") {
+    if (next[0] == "--on" || next[0] == "--timeout" || next[0] == "--selector" || next[0] == "--quiet" || next[0] == "--frame") {
       split(line, at, words, words.size() + 1);
     }
   }

@@ -1,0 +1,15 @@
+<!doctype html>
+<html>
+<head><meta charset="utf-8"><title>cross-origin frames</title></head>
+<!-- run.sh serves test/repl on two ports of 127.0.0.1 and loads this from the first, with the port of the
+     second in the query: frame.html from that port is cross-origin but same-site - in this page's process -
+     and from https://web.local cross-site - in a process of its own -->
+<body>
+  <button id="top">top</button>
+  <iframe id="samesite" title="same-site" width="320" height="90"></iframe>
+  <iframe id="crosssite" title="cross-site" width="320" height="90" src="https://web.local/frame.html"></iframe>
+  <script>
+    document.getElementById('samesite').src = `http://127.0.0.1:${new URLSearchParams(location.search).get('port')}/frame.html`;
+  </script>
+</body>
+</html>
