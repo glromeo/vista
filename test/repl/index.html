@@ -1,0 +1,39 @@
+<!doctype html>
+<html>
+<head>
+  <meta charset="utf-8">
+  <title>REPL test</title>
+  <style>
+    body { font: 14px sans-serif; margin: 8px; }
+    #pad { width: 200px; height: 80px; background: #ddd; }
+    #scroller { width: 200px; height: 60px; overflow: auto; }
+    #scroller div { height: 400px; }
+    #late { display: none; }
+  </style>
+</head>
+<!-- The page test/repl/run.sh drives through the REPL: every element is something a command acts on -->
+<body>
+  <h1>REPL test</h1>
+  <button id="count" onclick="out.textContent = 'clicked ' + (++clicks)">count</button>
+  <button id="confirm" onclick="out.textContent = 'confirm: ' + confirm('sure?')">confirm</button>
+  <button id="prompt" onclick="out.textContent = 'prompt: ' + prompt('name?', 'bob')">prompt</button>
+  <button id="later" onclick="setTimeout(() => late.style.display = 'block', 500)">later</button>
+  <button id="fetch" onclick="setTimeout(async () => { await fetch('data.json?' + Date.now()); out.textContent = 'fetched'; }, 200)">fetch</button>
+  <button id="download" onclick="const a = document.createElement('a'); a.href = 'data.json'; a.download = 'data.json'; a.click()">download</button>
+  <button id="busy" onclick="const t = performance.now(); while (performance.now() - t < 120);">busy</button>
+  <input id="name" aria-label="name">
+  <select id="fruit" aria-label="fruit"><option>apple</option><option>pear</option></select>
+  <input id="file" type="file" multiple aria-label="files" onchange="out.textContent = 'files: ' + [...this.files].map(f => f.name + ':' + f.size).join(', ')">
+  <div id="pad" onpointermove="if (event.buttons) moves++" onpointerenter="out.textContent = 'hovered'"></div>
+  <div id="scroller"><div>tall</div></div>
+  <div id="late">late</div>
+  <div id="out"></div>
+  <iframe src="frame.html" title="frame"></iframe>
+  <script>
+    let clicks = 0, moves = 0;
+    document.getElementById('name').addEventListener('input', e => out.textContent = 'name: ' + e.target.value);
+    document.getElementById('fruit').addEventListener('change', e => out.textContent = 'fruit: ' + e.target.value);
+    console.log('ready', {page: 'test'});
+  </script>
+</body>
+</html>

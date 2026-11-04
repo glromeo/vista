@@ -150,7 +150,7 @@ std::vector<std::string> parse(const std::string& line) {
 }
 
 // Files named on the command line are relative to where vistactl runs, not to the app: they go absolute.
-// upload <el> <file>...,  screenshot [file] [--on <el>],  trace stop [file]
+// upload <el> <file>...,  screenshot [file] [--on <el>],  trace stop [file],  downloads to <folder>
 void absolutize(std::vector<std::string>& words) {
   size_t cmd = !words.empty() && words[0].starts_with("@") ? 1 : 0;
   if (cmd >= words.size()) return;
@@ -160,6 +160,7 @@ void absolutize(std::vector<std::string>& words) {
   if (name == "upload") skip = 1;
   else if (name == "screenshot" || name == "shot") skip = 0, files = 1;
   else if (name == "trace" && cmd + 1 < words.size() && words[cmd + 1] == "stop") skip = 1, files = 1;
+  else if (name == "downloads" && cmd + 2 < words.size() && words[cmd + 1] == "to" && words[cmd + 2] != "default") skip = 1, files = 1;
   else return;
   size_t positional = 0;
   for (size_t i = cmd + 1; i < words.size(); i++) {

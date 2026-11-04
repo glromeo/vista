@@ -197,6 +197,25 @@ struct DevTools {
   };
   std::map<std::string, Listener> listeners;  // the UI thread's, but for their names: under the mutex
 
+  // Downloads, from DownloadStarting: state written on the UI thread, read under the mutex
+  struct Download {
+    int n;
+    std::string uri, mime, path, state = "in progress", reason;
+    long long received = 0, total = -1;
+    bool waited = false;  // returned by `downloads wait` already
+  };
+  std::deque<Download> downloads;
+  int downloadCount = 0;
+  std::wstring downloadDir;  // `downloads to`: where they go, without WebView2's download flyout; empty: its default
+  std::vector<wil::com_ptr<ICoreWebView2DownloadOperation>> operations;  // UI thread: kept while their events matter
+
+  Download* download(int n) {
+    for (auto& d : downloads) {
+      if (d.n == n) return &d;
+    }
+    return nullptr;
+  }
+
   // `trace`: Tracing.dataCollected's events, joined by commas, until Tracing.tracingComplete
   bool tracing = false;
   std::string trace;
@@ -344,6 +363,36 @@ void onEvent(DevTools& dt, const std::string& name, const Document& e) {
 
 }  // namespace
 
+namespace {
+
+// Where a download goes in `dir`: the name WebView2 made unique in its own folder, "file (2).txt", as
+// it was, "file.txt", made unique in `dir` instead - against the files there and the downloads
+// already given a name, which may not have started writing yet
+std::wstring uniquePath(const std::wstring& dir, const std::wstring& suggested) {
+  namespace fs = std::filesystem;
+  const fs::path name = fs::path(suggested).filename();
+  std::wstring stem = name.stem().wstring();
+  const std::wstring ext = name.extension().wstring();
+  if (stem.size() > 4 && stem.back() == L')') {
+    if (auto open = stem.rfind(L" ("); open != std::wstring::npos && open + 2 < stem.size() - 1 &&
+                                       std::all_of(stem.begin() + open + 2, stem.end() - 1, iswdigit)) {
+      stem.erase(open);
+    }
+  }
+  static std::mutex mutex;  // every window's downloads
+  static std::set<std::wstring> given;
+  std::lock_guard lock(mutex);
+  for (int n = 0;; n++) {
+    fs::path p = fs::path(dir) / (stem + (n ? std::format(L" ({})", n) : L"") + ext);
+    if (!fs::exists(p) && !given.contains(p.wstring())) {
+      given.insert(p.wstring());
+      return p.wstring();
+    }
+  }
+}
+
+}  // namespace
+
 std::shared_ptr<DevTools> REPL::attachable() {
   return enabled ? std::make_shared<DevTools>() : nullptr;
 }
@@ -377,6 +426,88 @@ void REPL::attach(const WebView* window) {
   for (const wchar_t* domain : {L"Runtime.enable", L"Log.enable", L"Network.enable", L"Page.enable"}) {
     view->CallDevToolsProtocolMethod(domain, L"{}", nullptr);
   }
+  if (auto view4 = view.try_query<ICoreWebView2_4>()) {
+    DevTools* d = dt.get();  // the handlers run while the view lives, which the window's DevTools outlive
+    EventRegistrationToken starting;
+    view4->add_DownloadStarting(
+        Callback<ICoreWebView2DownloadStartingEventHandler>(
+            [d](ICoreWebView2*, ICoreWebView2DownloadStartingEventArgs* args) -> HRESULT {
+              wil::com_ptr<ICoreWebView2DownloadOperation> op;
+              args->get_DownloadOperation(&op);
+              if (!op) return S_OK;
+              std::wstring dir;
+              {
+                std::lock_guard lock(d->mutex);
+                dir = d->downloadDir;
+              }
+              if (!dir.empty()) {
+                wil::unique_cotaskmem_string path;
+                args->get_ResultFilePath(&path);
+                args->put_ResultFilePath(uniquePath(dir, path.get()).c_str());
+                args->put_Handled(TRUE);  // no flyout
+              }
+              wil::unique_cotaskmem_string uri, mime, path;
+              op->get_Uri(&uri);
+              op->get_MimeType(&mime);
+              args->get_ResultFilePath(&path);
+              INT64 total = -1;
+              op->get_TotalBytesToReceive(&total);
+              int n;
+              {
+                std::lock_guard lock(d->mutex);
+                n = ++d->downloadCount;
+                d->downloads.push_back({.n = n, .uri = utf8(uri.get()), .mime = utf8(mime.get()), .path = utf8(path.get()), .total = total});
+                if (d->downloads.size() > 100) d->downloads.pop_front();
+              }
+              d->log(std::format("[download] #{} {}", n, utf8(uri.get())));
+              auto update = [d, n](ICoreWebView2DownloadOperation* op, IUnknown*) -> HRESULT {
+                COREWEBVIEW2_DOWNLOAD_STATE state{};
+                op->get_State(&state);
+                INT64 received = 0, total = -1;
+                op->get_BytesReceived(&received);
+                op->get_TotalBytesToReceive(&total);
+                wil::unique_cotaskmem_string path;
+                op->get_ResultFilePath(&path);
+                COREWEBVIEW2_DOWNLOAD_INTERRUPT_REASON reason{};
+                op->get_InterruptReason(&reason);
+                std::lock_guard lock(d->mutex);
+                if (auto* dl = d->download(n)) {
+                  dl->received = received;
+                  dl->total = total;
+                  if (path) dl->path = utf8(path.get());
+                  dl->state = state == COREWEBVIEW2_DOWNLOAD_STATE_COMPLETED     ? "completed"
+                              : state == COREWEBVIEW2_DOWNLOAD_STATE_INTERRUPTED ? "interrupted"
+                                                                                 : "in progress";
+                  if (state == COREWEBVIEW2_DOWNLOAD_STATE_INTERRUPTED) dl->reason = std::format("reason {}", static_cast<int>(reason));
+                }
+                return S_OK;
+              };
+              EventRegistrationToken t;
+              op->add_StateChanged(Callback<ICoreWebView2StateChangedEventHandler>(update).Get(), &t);
+              op->add_BytesReceivedChanged(Callback<ICoreWebView2BytesReceivedChangedEventHandler>(update).Get(), &t);
+              d->operations.push_back(op);
+              if (d->operations.size() > 100) d->operations.erase(d->operations.begin());
+              return S_OK;
+            })
+            .Get(),
+        &starting);
+    // A second download from a page asks the user first, in a WebView2 prompt DevTools can't answer
+    // nor grant: once an agent took downloads over with `downloads to`, they're allowed
+    EventRegistrationToken permission;
+    view->add_PermissionRequested(
+        Callback<ICoreWebView2PermissionRequestedEventHandler>(
+            [d](ICoreWebView2*, ICoreWebView2PermissionRequestedEventArgs* args) -> HRESULT {
+              COREWEBVIEW2_PERMISSION_KIND kind{};
+              args->get_PermissionKind(&kind);
+              if (kind != COREWEBVIEW2_PERMISSION_KIND_MULTIPLE_AUTOMATIC_DOWNLOADS) return S_OK;
+              std::lock_guard lock(d->mutex);
+              if (!d->downloadDir.empty()) args->put_State(COREWEBVIEW2_PERMISSION_STATE_ALLOW);
+              return S_OK;
+            })
+            .Get(),
+        &permission);
+  }
+
   EventRegistrationToken token;
   view->add_NavigationCompleted(
       Callback<ICoreWebView2NavigationCompletedEventHandler>(
@@ -1485,6 +1616,60 @@ emulate reset                               all of them off)";
   }
 
   ////////////////////////////////////////////////////////////////////////////////////////////////////////////////////
+  // Downloads
+
+  static std::string line(const DevTools::Download& d) {
+    std::string size = d.total >= 0 ? std::format("{}/{} B", d.received, d.total) : std::format("{} B", d.received);
+    return std::format("#{} {}{} {} {} {} -> {}", d.n, d.state, d.reason.empty() ? "" : " (" + d.reason + ")", size, d.mime, d.uri, d.path);
+  }
+
+  static std::string downloads(WebView* w, const Args& a) {
+    DevTools& d = dt(w);
+    const std::string sub = a.words.empty() ? "" : a.words[0];
+    if (sub == "to") {
+      if (a.words.size() < 2) throw Error("usage: downloads to <folder>|default");
+      std::wstring dir;
+      if (a.words[1] != "default") {
+        const std::filesystem::path p = wide(a.words[1]);
+        if (!p.is_absolute()) throw Error(a.words[1] + ": not an absolute path (vistactl makes paths absolute)");
+        std::error_code error;
+        std::filesystem::create_directories(p, error);
+        if (!std::filesystem::is_directory(p)) throw Error("cannot make the folder " + a.words[1]);
+        dir = p.wstring();
+      }
+      std::lock_guard lock(d.mutex);
+      d.downloadDir = dir;
+      return dir.empty() ? "downloads go where WebView2 puts them, with its download flyout" : "downloads go to " + utf8(dir);
+    }
+    if (sub == "wait") {
+      // the first download no wait has returned yet - one a click just started may not have begun
+      const int timeout = a.number("timeout", 30000);
+      const auto until = steady_clock::now() + milliseconds(timeout);
+      for (;;) {
+        {
+          std::lock_guard lock(d.mutex);
+          auto next = std::find_if(d.downloads.begin(), d.downloads.end(), [](auto& dl) { return !dl.waited; });
+          if (next != d.downloads.end() && next->state != "in progress") {
+            next->waited = true;
+            if (next->state == "interrupted") throw Error(line(*next));
+            return line(*next);
+          }
+          if (steady_clock::now() > until) {
+            throw Error(next == d.downloads.end() ? std::format("no download started in {} ms", timeout) : "not finished in time: " + line(*next));
+          }
+        }
+        std::this_thread::sleep_for(milliseconds(50));
+      }
+    }
+    if (!sub.empty()) throw Error("usage: downloads [--clear] | downloads wait [--timeout ms] | downloads to <folder>|default");
+    std::lock_guard lock(d.mutex);
+    std::string out = d.downloadDir.empty() ? "" : "going to " + utf8(d.downloadDir) + "\n";
+    for (auto& dl : d.downloads) out += line(dl) + "\n";
+    if (a.has("clear")) d.downloads.clear();
+    return out.empty() ? "(no downloads)" : out;
+  }
+
+  ////////////////////////////////////////////////////////////////////////////////////////////////////////////////////
   // Events and traces
 
   static std::string listen(WebView* w, const Words& names) {
@@ -1751,6 +1936,8 @@ screenshot [file] [--full] [--on <el>] [--screen]
                                  the unbounded popups DevTools can't see
 console [--clear]                console messages, exceptions and navigations
 network [--filter s] [--clear]   the requests;  request <#n> [--full]  one, with its response body
+downloads [--clear]              the downloads: state, bytes, file;  downloads wait [--timeout ms]  for the last
+downloads to <folder>|default    where the next ones go, without WebView2's flyout
 resize <width> <height>          the page's size, in CSS px
 window                           the native window: placement, state, DPI, monitor
 window minimize|maximize|restore|focus    window monitors
@@ -2112,6 +2299,7 @@ std::string REPL::W::dispatch(const Words& words) {
   }
   if (cmd == "emulate") return emulate(w, args({"latency", "down", "up", "dpr"}));
   if (cmd == "window") return window(w, args());
+  if (cmd == "downloads") return downloads(w, args({"timeout"}));
   if (cmd == "events") {
     auto a = args({"filter"});
     if (!a.words.empty() && a.words[0] == "listen") {

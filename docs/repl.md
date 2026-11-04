@@ -54,6 +54,9 @@ with a leading `@N`: `vistactl @2 snapshot`.
 | `screenshot [file] [--full] [--on <el>] [--screen]` | a PNG, by default in `%TEMP%`; `--screen` takes the screen's pixels |
 | `console [--clear]` | console messages, exceptions (thrown objects previewed), navigations |
 | `network [--filter s] [--clear]`, `request <#n> [--full]` | the requests; one, with its response body |
+| `downloads [--clear]` | the downloads (the last 100): state, bytes, type, URL, file |
+| `downloads wait [--timeout ms]` | until the next download not yet waited for has finished (a click's may not have started yet); each is returned once |
+| `downloads to <folder>\|default` | where the next downloads go, without WebView2's download flyout, named as the page meant (`data.json`, then `data (1).json`); a page's second download is allowed rather than prompting. `default`: back to WebView2's folder and flyout |
 | `resize <w> <h>` | the page's size in CSS px |
 | `window` | the native window: state (normal, maximized, minimized; hidden; foreground), normal placement, DPI, monitor |
 | `window minimize\|maximize\|restore\|focus`, `window monitors` | as the page's `chrome.vista` calls do; `focus` brings it to the front (restoring it if minimized); the monitors with their work areas and DPI |
@@ -78,6 +81,12 @@ with a leading `@N`: `vistactl @2 snapshot`.
 same-origin iframes too), or `x,y` in CSS px of the viewport. A uid stays valid as long as its DOM node
 lives.
 
+## Tests
+
+`test/repl/run.sh [bin dir]` (Git Bash, after a build) starts `test_main --repl=repl-test` on
+`test/repl/index.html` and checks every command through vistactl, in about 10 s. It prints each failure
+and exits 1 on any.
+
 ## Notes
 
 - Input goes through DevTools (`Input.dispatchMouseEvent` / `dispatchKeyEvent`), hit-tested in the page,
@@ -95,6 +104,11 @@ lives.
 - Overrides belong to the window's DevTools session: they hold across navigations and reloads, until
   turned off or the window closes. WebView2's own prompts (permissions) are outside the page, like its
   dialogs' were: DevTools input can't answer them, so grant permissions first with `emulate permission`.
+- `window.open()` opens WebView2's own popup window, not a vista window: it isn't listed in `windows`
+  and can't be driven. A vista window can't host it instead: WebView2 aborts the process when a popup is
+  handed a view created on another thread (`put_NewWindow`), and each vista window has its own.
+- Without `downloads to`, a page's second download prompts the user ("Download multiple files"), in
+  WebView2's UI, out of DevTools' reach.
 - A minimized window's page keeps running (`visibilityState` stays `visible`), but its view is shrunk
   with the window: screenshots of it are a sliver.
 - vistactl makes the files `upload`, `screenshot` and `trace stop` name absolute against its own
