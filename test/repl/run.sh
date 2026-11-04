@@ -84,6 +84,35 @@ ok "press a key" pressed press Backspace
 js "...the keys reached the field" '""' 'document.querySelector("#name").value'
 ok "fill a select" "selected pear" fill '#fruit' pear
 js "...the select" '"fruit: pear"' 'out.textContent'
+ok "fill a checkbox" checked fill '#agree' true
+js "...the page saw it" '"agree: true"' 'out.textContent'
+ok "fill a checkbox off" unchecked fill '#agree' off
+fails "fill a checkbox, not a boolean" "takes true or false" fill '#agree' maybe
+ok "form" "#name: filled" form '#name' Bea '#fruit' apple '#agree' yes '#large' true
+js "...every field" '"Bea apple true true"' '["#name", "#fruit", "#agree", "#large"].map(s => document.querySelector(s)).map(e => e.type === "checkbox" || e.type === "radio" ? e.checked : e.value).join(" ")'
+fails "form, a value missing" "usage: form" form '#name'
+ok "focus the ime field" filled fill '#ime' ''
+ok "ime <text>" "composing" ime にほん
+js "...composing in the field" '"にほん"' 'document.querySelector("#ime").value'
+ok "ime commit <text>" committed ime commit 日本
+js "...the composition events" '"start,update にほん,update 日本,end 日本"' 'compositions.join(",")'
+js "...the field" '"日本"' 'document.querySelector("#ime").value'
+"${V[@]}" eval 'compositions.length = 0' >/dev/null
+"${V[@]}" ime abc >/dev/null
+ok "ime cancel" cancelled ime cancel
+js "...the field is unchanged" '"日本"' 'document.querySelector("#ime").value'
+fails "ime commit with nothing composed" "nothing is being composed" ime commit
+saved=$("${V[@]}" clipboard 2>/dev/null)
+ok "clipboard set" set clipboard set 'from the REPL'
+ok "clipboard" 'from the REPL' clipboard
+"${V[@]}" fill '#name' '' >/dev/null
+ok "...pasted with Control+V" pressed press Control+V
+js "...into the field" '"from the REPL"' 'document.querySelector("#name").value'
+"${V[@]}" press Control+A >/dev/null
+"${V[@]}" eval 'document.querySelector("#name").value = "copied"; document.querySelector("#name").select(); 1' >/dev/null
+"${V[@]}" press Control+C >/dev/null
+ok "...copied with Control+C" copied clipboard
+"${V[@]}" clipboard set "$saved" >/dev/null  # the user's, as it was
 ok "hover" hovering hover '#pad'
 js "...the page saw the pointer" '"hovered"' 'out.textContent'
 ok "drag" dragged drag '#pad' 150,60
@@ -127,6 +156,14 @@ ok "console" "ready {page: \"test\"}" console
 "${V[@]}" eval 'setTimeout(() => { throw new Error("late boom") }); 1' >/dev/null
 "${V[@]}" sleep 200 >/dev/null
 ok "console shows exceptions" "late boom" console
+ok "...on a line each" "(... console #" console
+"${V[@]}" eval 'nested(); 1' >/dev/null
+"${V[@]}" sleep 200 >/dev/null
+n=$("${V[@]}" console | grep -m1 '\[error\] deep' | sed -E 's/^#([0-9]+).*/\1/')
+ok "console <#n>: the stack" "at later (https://web.local/index.html" console "#$n"
+ok "...its async part" "-- setTimeout --" console "$n"
+ok "...its objects, whole" '"b": "c"' console "$n"
+fails "console <#n>, no such message" "no message #99999" console 99999
 ok "network" "data.json" network --filter data.json
 n=$("${V[@]}" network --filter data.json | head -1 | sed -E 's/^#([0-9]+).*/\1/')
 ok "request, with its body" '"fruit": "pear"' request "$n"

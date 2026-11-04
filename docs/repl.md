@@ -44,7 +44,10 @@ with a leading `@N`: `vistactl @2 snapshot`.
 | `eval [--on <el>] <code>` | script in the main frame, as the DevTools console runs it: top-level `await`, user activation (so `showUnboundedElement()` works). Prints the result as JSON. With `--on`, `<code>` is a function called with the element |
 | `snapshot` | the accessibility tree, a `[uid]` per node, same-origin iframes nested in place |
 | `click <el> [--double] [--right]`, `hover <el>`, `scroll <el> <dy> [dx]`, `drag <el> <el>` | mouse input |
-| `fill <el> <text>`, `type <text>`, `press <key> [count]` | replace a field's text (or pick a `<select>` option); insert text at the focus; keys and shortcuts: `Enter`, `Escape`, `ArrowDown`, `Control+A`, `Shift+Tab` |
+| `fill <el> <text>`, `type <text>`, `press <key> [count]` | replace a field's text, pick a `<select>` option, or click a checkbox or radio button to `true`/`false` (`on`/`off`, `yes`/`no`, `1`/`0`); insert text at the focus; keys and shortcuts: `Enter`, `Escape`, `ArrowDown`, `Control+A`, `Shift+Tab` |
+| `form <el> <value> [<el> <value> ...]` | `fill` for each pair |
+| `clipboard`, `clipboard set <text>` | the system clipboard's text - the user's, shared with every app. With `press Control+C`/`Control+V`, copy and paste |
+| `ime <text>`, `ime commit [text]`, `ime cancel` | compose text as an input method does (`compositionstart`, `compositionupdate`), then insert it (`compositionend`) or drop it |
 | `upload <el> <file> [file...]` | set the files of an `<input type=file>` (`change` fires); vistactl makes the paths absolute against its own directory |
 | `wait [--gone] [--timeout ms] <text>` | until the text is in the page, iframes included (or gone) |
 | `wait [--gone] --selector <css>` | until an element matching it is visible (`checkVisibility()`), same-origin iframes included (or none is) |
@@ -52,7 +55,8 @@ with a leading `@N`: `vistactl @2 snapshot`.
 | `wait --idle [--quiet ms]` | until no request is pending and none started or ended for 500 ms, counted from the wait's start; EventSources and WebSockets don't count |
 | `dialog`, `dialog accept [text]`, `dialog dismiss` | the `alert`/`confirm`/`prompt`/`beforeunload` dialog the page is blocked on; answer it (a prompt accepted without text answers its default) |
 | `screenshot [file] [--full] [--on <el>] [--screen]` | a PNG, by default in `%TEMP%`; `--screen` takes the screen's pixels |
-| `console [--clear]` | console messages, exceptions (thrown objects previewed), navigations |
+| `console [--clear]` | console messages, exceptions (thrown objects previewed), navigations, dialogs, downloads: one line each, by number |
+| `console <#n>` | one in full: its whole text (an Error's stack), its stack trace with the async parts (`-- setTimeout --`), and each object argument as JSON, read from the page while it lives |
 | `network [--filter s] [--clear]`, `request <#n> [--full]` | the requests; one, with its response body |
 | `downloads [--clear]` | the downloads (the last 100): state, bytes, type, URL, file |
 | `downloads wait [--timeout ms]` | until the next download not yet waited for has finished (a click's may not have started yet); each is returned once |

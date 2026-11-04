@@ -23,6 +23,9 @@
   <button id="busy" onclick="const t = performance.now(); while (performance.now() - t < 120);">busy</button>
   <input id="name" aria-label="name">
   <select id="fruit" aria-label="fruit"><option>apple</option><option>pear</option></select>
+  <input id="agree" type="checkbox" aria-label="agree" onchange="out.textContent = 'agree: ' + this.checked">
+  <input id="small" type="radio" name="size" aria-label="small"><input id="large" type="radio" name="size" aria-label="large">
+  <input id="ime" aria-label="ime">
   <input id="file" type="file" multiple aria-label="files" onchange="out.textContent = 'files: ' + [...this.files].map(f => f.name + ':' + f.size).join(', ')">
   <div id="pad" onpointermove="if (event.buttons) moves++" onpointerenter="out.textContent = 'hovered'"></div>
   <div id="scroller"><div>tall</div></div>
@@ -30,7 +33,12 @@
   <div id="out"></div>
   <iframe src="frame.html" title="frame"></iframe>
   <script>
-    let clicks = 0, moves = 0;
+    let clicks = 0, moves = 0, compositions = [];
+    // composition events have no on* attributes
+    for (const type of ['compositionstart', 'compositionupdate', 'compositionend']) {
+      document.getElementById('ime').addEventListener(type, e => compositions.push(type.slice(11) + (e.data ? ' ' + e.data : '')));
+    }
+    function nested() { setTimeout(function later() { console.error('deep', {list: [1, 2, 3], nested: {a: {b: 'c'}}}); }, 10); }
     document.getElementById('name').addEventListener('input', e => out.textContent = 'name: ' + e.target.value);
     document.getElementById('fruit').addEventListener('change', e => out.textContent = 'fruit: ' + e.target.value);
     console.log('ready', {page: 'test'});

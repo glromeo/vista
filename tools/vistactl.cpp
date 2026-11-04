@@ -124,7 +124,7 @@ std::vector<std::string> parse(const std::string& line) {
   const std::string cmd = words.back();
   size_t positional = std::string::npos;
   if (cmd == "eval" || cmd == "js" || cmd == "type" || cmd == "wait") positional = 0;
-  else if (cmd == "fill" || cmd == "cdp" || cmd == "dialog") positional = 1;
+  else if (cmd == "fill" || cmd == "cdp" || cmd == "dialog" || cmd == "clipboard" || cmd == "ime") positional = 1;
   if (positional == std::string::npos) {
     split(line, at, words, SIZE_MAX);
     return words;

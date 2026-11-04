@@ -162,7 +162,15 @@ struct DevTools {
   static constexpr size_t MAX_NETWORK = 1000;
 
   std::mutex mutex;  // the logs: written on the UI thread, read by the REPL's
-  std::deque<std::string> console;
+  // A console message, an exception, a navigation...: `console` lists them by number, `console <#n>`
+  // shows one with its stack and its object arguments, expanded from the page while they live
+  struct Message {
+    int n;
+    std::string text, stack;
+    std::vector<std::string> objects;  // RemoteObject ids of its arguments, or of the exception
+  };
+  std::deque<Message> console;
+  int messages = 0;
   std::deque<std::pair<int, Request>> network;  // by the number `network` shows
   int requests = 0;
   steady_clock::time_point lastRequest;  // when a request last started or ended: `wait --idle`
@@ -180,6 +188,7 @@ struct DevTools {
   std::map<std::string, std::string> emulation;
   std::map<std::string, std::string> mediaFeatures;  // name -> value; "media" for the media type
   std::map<std::string, std::string> permissions;    // name -> granted, denied or prompt
+  std::string composition;                           // `ime`: the text being composed, for `ime commit`
 
   std::vector<wil::com_ptr<ICoreWebView2DevToolsProtocolEventReceiver>> receivers;
 
@@ -222,9 +231,9 @@ struct DevTools {
   size_t traceEvents = 0;
   std::atomic<bool> traceComplete{false};
 
-  void log(std::string line) {
+  void log(std::string text, std::string stack = "", std::vector<std::string> objects = {}) {
     std::lock_guard lock(mutex);
-    console.push_back(std::move(line));
+    console.push_back({++messages, std::move(text), std::move(stack), std::move(objects)});
     if (console.size() > MAX_CONSOLE) console.pop_front();
   }
 
@@ -272,6 +281,22 @@ std::string describe(const Value& arg) {
   return str(arg, {"type"}, "?");
 }
 
+// A Runtime.StackTrace as DevTools shows it, its async parents included
+std::string stackOf(const Value& trace) {
+  std::string out;
+  for (const Value* t = &trace; t && t->IsObject(); t = member(*t, "parent")) {
+    if (t != &trace) out += std::format("  -- {} --\n", str(*t, {"description"}, "async"));
+    const Value& frames = path(*t, {"callFrames"});
+    if (!frames.IsArray()) continue;
+    for (auto& f : frames.GetArray()) {
+      const std::string fn = str(f, {"functionName"}), url = str(f, {"url"});
+      out += std::format("  at {} ({}:{}:{})\n", fn.empty() ? "(anonymous)" : fn, url.empty() ? "<anonymous>" : url,
+                         fmt(num(f, {"lineNumber"}) + 1), fmt(num(f, {"columnNumber"}) + 1));
+    }
+  }
+  return out;
+}
+
 std::string where(const std::string& url, double line) {
   if (url.empty()) return "";
   return std::format("  ({}:{})", url, fmt(line + 1));
@@ -284,23 +309,28 @@ void onEvent(DevTools& dt, const std::string& name, const Document& e) {
   }
   if (name == "Runtime.consoleAPICalled") {
     std::string text;
+    std::vector<std::string> objects;
     if (const Value* args = member(e, "args"); args && args->IsArray()) {
       for (auto& arg : args->GetArray()) {
         if (!text.empty()) text += ' ';
         text += describe(arg);
+        if (auto id = str(arg, {"objectId"}); !id.empty()) objects.push_back(id);
       }
     }
     const Value& frames = path(e, {"stackTrace", "callFrames"});
     std::string at;
     if (frames.IsArray() && !frames.Empty()) at = where(str(frames[0], {"url"}), num(frames[0], {"lineNumber"}));
-    dt.log(std::format("[{}] {}{}", str(e, {"type"}, "log"), text, at));
+    dt.log(std::format("[{}] {}{}", str(e, {"type"}, "log"), text, at), stackOf(path(e, {"stackTrace"})), std::move(objects));
   } else if (name == "Runtime.exceptionThrown") {
     const Value& d = path(e, {"exceptionDetails"});
     const Value& ex = path(d, {"exception"});
     // an Error's description is its stack; anything else thrown is shown by its properties
     std::string text = preview(ex);
     if (text.empty()) text = describe(ex);
-    dt.log(std::format("[exception] {} {}{}", str(d, {"text"}, "Uncaught"), text, where(str(d, {"url"}), num(d, {"lineNumber"}))));
+    std::vector<std::string> objects;
+    if (auto id = str(ex, {"objectId"}); !id.empty()) objects.push_back(id);
+    dt.log(std::format("[exception] {} {}{}", str(d, {"text"}, "Uncaught"), text, where(str(d, {"url"}), num(d, {"lineNumber"}))),
+           stackOf(path(d, {"stackTrace"})), std::move(objects));
   } else if (name == "Log.entryAdded") {
     const Value& entry = path(e, {"entry"});
     std::string url = str(entry, {"url"});
@@ -426,6 +456,8 @@ void REPL::attach(const WebView* window) {
   for (const wchar_t* domain : {L"Runtime.enable", L"Log.enable", L"Network.enable", L"Page.enable"}) {
     view->CallDevToolsProtocolMethod(domain, L"{}", nullptr);
   }
+  // stacks through setTimeout, promises, events: `console <#n>` shows them
+  view->CallDevToolsProtocolMethod(L"Runtime.setAsyncCallStackDepth", L"{\"maxDepth\":32}", nullptr);
   if (auto view4 = view.try_query<ICoreWebView2_4>()) {
     DevTools* d = dt.get();  // the handlers run while the view lives, which the window's DevTools outlive
     EventRegistrationToken starting;
@@ -1270,13 +1302,48 @@ struct REPL::W {
     return out.empty() ? "no window is open" : out;
   }
 
+  // The list, a line each - an Error's stack, in its text, shown by `console <#n>` - or one message in full
   static std::string console(WebView* w, const Args& a) {
     DevTools& d = dt(w);
+    if (!a.words.empty()) return message(w, integer(a.words[0].starts_with("#") ? a.words[0].substr(1) : a.words[0], "message"));
     std::lock_guard lock(d.mutex);
     std::string out;
-    for (auto& line : d.console) out += line + "\n";
+    for (auto& m : d.console) {
+      const size_t newline = m.text.find('\n');
+      out += std::format("#{} {}{}\n", m.n, m.text.substr(0, newline),
+                         newline == std::string::npos ? "" : std::format("  (... console #{})", m.n));
+    }
     if (a.has("clear")) d.console.clear();
     return out.empty() ? "(no messages)" : out;
+  }
+
+  static std::string message(WebView* w, int n) {
+    DevTools::Message m;
+    {
+      DevTools& d = dt(w);
+      std::lock_guard lock(d.mutex);
+      auto it = std::find_if(d.console.begin(), d.console.end(), [n](auto& m) { return m.n == n; });
+      if (it == d.console.end()) throw Error(std::format("no message #{}", n));
+      m = *it;
+    }
+    std::string out = std::format("#{} {}\n", m.n, m.text);
+    if (!m.stack.empty()) out += "stack:\n" + m.stack;
+    for (size_t i = 0; i < m.objects.size(); i++) {
+      std::string shown;
+      try {
+        // as JSON, whole; what JSON can't hold (cycles, DOM nodes) as the page would string it
+        auto r = cdp(w, "Runtime.callFunctionOn",
+                     std::format(R"({{"objectId":{},"functionDeclaration":{},"returnByValue":true}})", quote(m.objects[i]),
+                                 quote("function () { try { const s = JSON.stringify(this, (k, v) => typeof v === 'bigint' ? v + 'n' : v, 2);"
+                                       " if (s !== undefined && s !== '{}') return s; } catch {} return String(this); }")));
+        shown = str(r, {"result", "value"});
+        if (shown.size() > 4000) shown = shown.substr(0, 4000) + std::format("\n... {} more characters", shown.size() - 4000);
+      } catch (const Error&) {
+        shown = "(gone - the page navigated or released it)";
+      }
+      out += std::format("object {}:\n{}\n", i + 1, shown);
+    }
+    return out;
   }
 
   static std::string network(WebView* w, const Args& a) {
@@ -1861,6 +1928,86 @@ emulate reset                               all of them off)";
     return out;
   }
 
+  ////////////////////////////////////////////////////////////////////////////////////////////////////////////////////
+  // Forms, the clipboard
+
+  // A field's value, as a user would set it: typed into a text field (its text replaced), picked in a
+  // <select>, clicked to the state asked for in a checkbox or radio button (true/on/yes/1 or not)
+  static std::string fill(WebView* w, const std::string& target, const std::string& text) {
+    auto d = callOn(w, backendOf(w, target),
+                    "function (el, text) {"
+                    "  if (el.tagName === 'SELECT') {"
+                    "    const o = [...el.options].find(o => o.label === text || o.value === text || o.textContent.trim() === text);"
+                    "    if (!o) throw new Error('no option ' + text);"
+                    "    el.value = o.value;"
+                    "    el.dispatchEvent(new Event('input', {bubbles: true}));"
+                    "    el.dispatchEvent(new Event('change', {bubbles: true}));"
+                    "    return 'selected';"
+                    "  }"
+                    "  if (el.type === 'checkbox' || el.type === 'radio') {"
+                    "    const want = /^(true|on|yes|1|checked)$/i.test(text);"
+                    "    if (!want && !/^(false|off|no|0|unchecked)$/i.test(text)) throw new Error('a checkbox takes true or false, not ' + text);"
+                    "    if (el.checked !== want) el.click();"
+                    "    return el.checked ? 'checked' : 'unchecked';"
+                    "  }"
+                    "  el.focus();"
+                    "  if (/^(INPUT|TEXTAREA)$/.test(el.tagName)) el.select();"
+                    "  else if (el.isContentEditable) {"
+                    "    const r = el.ownerDocument.createRange(); r.selectNodeContents(el);"
+                    "    const s = el.ownerDocument.defaultView.getSelection(); s.removeAllRanges(); s.addRange(r);"
+                    "  }"
+                    "  return 'focused';"
+                    "}",
+                    std::format(R"({{"value":{}}})", quote(text)));
+    const std::string done = str(d, {"result", "value"});
+    if (done == "selected") return "selected " + text;
+    if (done == "checked" || done == "unchecked") return done;
+    if (text.empty()) press(w, "Delete");
+    else cdp(w, "Input.insertText", std::format(R"({{"text":{}}})", quote(text)));
+    return "filled";
+  }
+
+  // The system's clipboard - the user's, shared with every app
+  static std::string clipboard(WebView* w, const Args& a) {
+    const HWND h = w->hWnd;
+    auto open = [h] {
+      for (int i = 0; i < 40; i++) {
+        if (OpenClipboard(h)) return;
+        std::this_thread::sleep_for(milliseconds(25));
+      }
+      throw Error("the clipboard is busy");
+    };
+    if (a.words.empty()) {
+      open();
+      std::string text;
+      HANDLE data = GetClipboardData(CF_UNICODETEXT);
+      if (data) {
+        if (auto* p = static_cast<const wchar_t*>(GlobalLock(data))) {
+          text = utf8(p);
+          GlobalUnlock(data);
+        }
+      }
+      CloseClipboard();
+      return data ? text : "(no text on the clipboard)";
+    }
+    if (a.words[0] != "set") throw Error("usage: clipboard | clipboard set <text>");
+    const std::wstring text = wide(join(a.words, 1));
+    const size_t bytes = (text.size() + 1) * sizeof(wchar_t);
+    HGLOBAL g = GlobalAlloc(GMEM_MOVEABLE, bytes);
+    if (!g) throw Error("out of memory");
+    memcpy(GlobalLock(g), text.c_str(), bytes);
+    GlobalUnlock(g);
+    open();
+    EmptyClipboard();
+    const bool set = SetClipboardData(CF_UNICODETEXT, g) != nullptr;
+    CloseClipboard();
+    if (!set) {
+      GlobalFree(g);
+      throw Error("cannot set the clipboard");
+    }
+    return "set";
+  }
+
   // A RemoteObject as JS tests it
   static bool truthy(const Value& r) {
     const std::string type = str(r, {"type"});
@@ -1921,7 +2068,12 @@ eval [--on <el>] <code>          script in the page, as the DevTools console run
                                  function, called with the element
 snapshot                         the accessibility tree, with a [uid] per node: what <el> takes
 click <el> [--double] [--right]  hover <el>   scroll <el> <dy> [dx]   drag <el> <el>
-fill <el> <text>                 replaces a field's text, or picks a <select>'s option
+fill <el> <text>                 replaces a field's text, picks a <select>'s option, or checks a checkbox
+                                 or radio button (true/false)
+form <el> <value> [<el> <value> ...]   fills several fields
+clipboard                        the system clipboard's text;  clipboard set <text>  (the user's clipboard)
+ime <text>                       composes text, as an input method does (compositionstart/update)
+ime commit [text] | ime cancel   ends the composition, inserting the text, or not
 upload <el> <file> [file...]     sets the files of an <input type=file>
 type <text>                      inserts text where the focus is
 press <key> [count]              Enter, Tab, Escape, ArrowDown, a, Control+A, Shift+Tab, ...
@@ -1934,7 +2086,8 @@ dialog [accept [text] | dismiss] the alert, confirm, prompt or beforeunload dial
 screenshot [file] [--full] [--on <el>] [--screen]
                                  a PNG (by default in %TEMP%); --screen takes the screen's pixels, with
                                  the unbounded popups DevTools can't see
-console [--clear]                console messages, exceptions and navigations
+console [--clear]                console messages, exceptions and navigations, by number
+console <#n>                     one in full: its stack (async parts too) and its objects, as JSON
 network [--filter s] [--clear]   the requests;  request <#n> [--full]  one, with its response body
 downloads [--clear]              the downloads: state, bytes, file;  downloads wait [--timeout ms]  for the last
 downloads to <folder>|default    where the next ones go, without WebView2's flyout
@@ -2152,30 +2305,37 @@ std::string REPL::W::dispatch(const Words& words) {
   if (cmd == "fill") {
     auto a = textArgs();
     if (a.words.empty()) throw Error("usage: fill <element> <text>");
-    const std::string text = join(a.words, 1);
-    auto d = callOn(w, backendOf(w, a.words[0]),
-                    "function (el, text) {"
-                    "  if (el.tagName === 'SELECT') {"
-                    "    const o = [...el.options].find(o => o.label === text || o.value === text || o.textContent.trim() === text);"
-                    "    if (!o) throw new Error('no option ' + text);"
-                    "    el.value = o.value;"
-                    "    el.dispatchEvent(new Event('input', {bubbles: true}));"
-                    "    el.dispatchEvent(new Event('change', {bubbles: true}));"
-                    "    return 'selected';"
-                    "  }"
-                    "  el.focus();"
-                    "  if (/^(INPUT|TEXTAREA)$/.test(el.tagName)) el.select();"
-                    "  else if (el.isContentEditable) {"
-                    "    const r = el.ownerDocument.createRange(); r.selectNodeContents(el);"
-                    "    const s = el.ownerDocument.defaultView.getSelection(); s.removeAllRanges(); s.addRange(r);"
-                    "  }"
-                    "  return 'focused';"
-                    "}",
-                    std::format(R"({{"value":{}}})", quote(text)));
-    if (str(d, {"result", "value"}) == "selected") return "selected " + text;
-    if (text.empty()) press(w, "Delete");
-    else cdp(w, "Input.insertText", std::format(R"({{"text":{}}})", quote(text)));
-    return "filled";
+    return fill(w, a.words[0], join(a.words, 1));
+  }
+  if (cmd == "form") {
+    auto a = args();
+    if (a.words.empty() || a.words.size() % 2) throw Error("usage: form <element> <value> [<element> <value> ...]");
+    std::string out;
+    for (size_t i = 0; i < a.words.size(); i += 2) out += std::format("{}: {}\n", a.words[i], fill(w, a.words[i], a.words[i + 1]));
+    return out;
+  }
+  if (cmd == "clipboard") return clipboard(w, textArgs());
+  if (cmd == "ime") {
+    auto a = textArgs();
+    if (a.words.empty()) throw Error("usage: ime <text> | ime commit [text] | ime cancel");
+    DevTools& d = dt(w);
+    if (a.words[0] == "commit") {
+      const std::string text = a.words.size() > 1 ? join(a.words, 1) : d.composition;
+      if (text.empty()) throw Error("nothing is being composed - ime <text> first, or ime commit <text>");
+      cdp(w, "Input.insertText", std::format(R"({{"text":{}}})", quote(text)));
+      d.composition.clear();
+      return "committed " + quote(text);
+    }
+    if (a.words[0] == "cancel") {
+      cdp(w, "Input.imeSetComposition", R"({"text":"","selectionStart":0,"selectionEnd":0})");
+      d.composition.clear();
+      return "cancelled";
+    }
+    const std::string text = join(a.words, 0);
+    const size_t length = wide(text).size();  // UTF-16 units, as the selection counts them
+    cdp(w, "Input.imeSetComposition", std::format(R"({{"text":{},"selectionStart":{},"selectionEnd":{}}})", quote(text), length, length));
+    d.composition = text;
+    return "composing " + quote(text) + " - ime commit, or ime cancel";
   }
   if (cmd == "type") {
     auto a = textArgs();
