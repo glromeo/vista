@@ -3,6 +3,7 @@
 #include <filesystem>
 #include <functional>
 #include <mutex>
+#include <vector>
 #include <shlwapi.h>
 #include <wrl.h>
 
@@ -153,6 +154,10 @@ LRESULT CALLBACK WebView::WndProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lPa
         self->show();
         return 0;
       }
+      if (wParam == SNAP_TIMER) {
+        self->checkSnap();
+        return 0;
+      }
       if (wParam == CLOSE_TIMER) {
         logger.info("Page did not close its window in time, closing it");
         KillTimer(hWnd, CLOSE_TIMER);
@@ -170,6 +175,68 @@ LRESULT CALLBACK WebView::WndProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lPa
       return TRUE;
   }
   return DefWindowProcW(hWnd, msg, wParam, lParam);
+}
+
+static void pressKeys(std::initializer_list<WORD> keys) {
+  std::vector<INPUT> inputs;
+  for (WORD key : keys) inputs.push_back({.type = INPUT_KEYBOARD, .ki = {.wVk = key}});
+  for (auto key = std::rbegin(keys); key != std::rend(keys); ++key) {
+    inputs.push_back({.type = INPUT_KEYBOARD, .ki = {.wVk = *key, .dwFlags = KEYEVENTF_KEYUP}});
+  }
+  SendInput(static_cast<UINT>(inputs.size()), inputs.data(), sizeof(INPUT));
+}
+
+// The Snap Layouts flyout, if it is the foreground window: explorer's XAML host, which Esc closes
+static HWND snapFlyout() {
+  HWND fg = GetForegroundWindow();
+  wchar_t name[64]{};
+  return fg && GetClassNameW(fg, name, 64) && wcscmp(name, L"XamlExplorerHostIslandWindow") == 0 ? fg : nullptr;
+}
+
+void WebView::snap() const {
+  // pressed again while it is up, Win+Z would not leave it be
+  if (snapFlyout()) return;
+  pressKeys({VK_LWIN, 'Z'});
+  snapAt = GetTickCount64();
+  KillTimer(hWnd, SNAP_TIMER);
+}
+
+void WebView::unsnap(double x, double y, double width, double height) const {
+  if (!snapAt) return;  // nothing opened, or already closed
+  const double scale = GetDpiForWindow(hWnd) / 96.0 * [this] {
+    double zoom = 1;
+    return ctrl && SUCCEEDED(ctrl->get_ZoomFactor(&zoom)) ? zoom : 1;
+  }();
+  POINT origin{};  // the view fills the client area
+  ClientToScreen(hWnd, &origin);
+  snapButton = {
+    origin.x + static_cast<LONG>(x * scale),
+    origin.y + static_cast<LONG>(y * scale),
+    origin.x + static_cast<LONG>((x + width) * scale),
+    origin.y + static_cast<LONG>((y + height) * scale),
+  };
+  checkSnap();
+  if (snapAt) SetTimer(hWnd, SNAP_TIMER, SNAP_POLL_MS, nullptr);
+}
+
+void WebView::checkSnap() const {
+  const auto done = [this] {
+    snapAt = 0;
+    KillTimer(hWnd, SNAP_TIMER);
+  };
+  HWND flyout = snapFlyout();
+  if (!flyout) {
+    // gone - a layout picked, a click elsewhere - unless it is yet to show: Win+Z takes a moment
+    if (GetTickCount64() - snapAt > 1000) done();
+    return;
+  }
+  POINT cursor{};
+  RECT rect{};
+  GetCursorPos(&cursor);
+  if (PtInRect(&snapButton, cursor) || (GetWindowRect(flyout, &rect) && PtInRect(&rect, cursor))) return;
+  // Esc reaches the flyout, the foreground window
+  pressKeys({VK_ESCAPE});
+  done();
 }
 
 void WebView::dragStart(int startX, int startY) const {

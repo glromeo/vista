@@ -25,6 +25,9 @@ constexpr UINT_PTR CLOSE_TIMER = 1;
 // How long a new window stays hidden, waiting for its page, before it is shown anyway
 constexpr UINT SHOW_TIMEOUT_MS = 2000;
 constexpr UINT_PTR SHOW_TIMER = 2;
+// How often unsnap() checks whether the pointer has left the Snap Layouts flyout and the button
+constexpr UINT SNAP_POLL_MS = 100;
+constexpr UINT_PTR SNAP_TIMER = 3;
 
 // A window's normal (restored) rect in physical pixels, and whether it is maximized - what
 // Get/SetWindowPlacement keep, so a maximized window restores to the size it had
@@ -119,6 +122,15 @@ class WebView {
   mutable std::unique_ptr<DragInfo> dragInfo;
   void dragStart(int startX, int startY) const;
   void dragMove(int startX, int startY) const;
+
+  // Snap Layouts, opened as Win+Z opens it: the flyout takes the foreground and stays up, unlike the
+  // one a native maximize button shows on hover, until unsnap() sees the pointer off it and the button
+  mutable ULONGLONG snapAt = 0;  // UI thread: when snap() pressed Win+Z, 0 once unsnap() is done
+  mutable RECT snapButton{};     // UI thread: the button, in screen px - where the pointer may go back to
+  void snap() const;
+  // `button` in CSS px of the viewport, empty for none
+  void unsnap(double x, double y, double width, double height) const;
+  void checkSnap() const;  // SNAP_TIMER: closes the flyout once the pointer is off it and the button
 
   // Opens another window at the cursor - or at `placement` - owned by the registry until joinAll()
   void open(int width, int height, std::wstring state, std::wstring url, std::optional<Placement> placement) const;

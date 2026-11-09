@@ -295,25 +295,6 @@ static std::wstring toWide(const char *utf8) {
   return wide;
 }
 
-void SimulateWinZKeyPress() {
-  INPUT inputs[4] = {};
-  // Press Win key
-  inputs[0].type = INPUT_KEYBOARD;
-  inputs[0].ki.wVk = VK_LWIN;
-  // Press Z key
-  inputs[1].type = INPUT_KEYBOARD;
-  inputs[1].ki.wVk = 'Z';
-  // Release Z key
-  inputs[2].type = INPUT_KEYBOARD;
-  inputs[2].ki.wVk = 'Z';
-  inputs[2].ki.dwFlags = KEYEVENTF_KEYUP;
-  // Release Win key
-  inputs[3].type = INPUT_KEYBOARD;
-  inputs[3].ki.wVk = VK_LWIN;
-  inputs[3].ki.dwFlags = KEYEVENTF_KEYUP;
-  SendInput(4, inputs, sizeof(INPUT));
-}
-
 void WebView::onJsonWebMessage(const wchar_t *txt) const {
   int utf8len = WideCharToMultiByte(CP_UTF8, 0, txt, -1, nullptr, 0, nullptr, nullptr);
   std::string json(utf8len - 1, 0);
@@ -347,7 +328,9 @@ void WebView::onJsonWebMessage(const wchar_t *txt) const {
     } else if (type == "restore") {
       ShowWindow(hWnd, SW_RESTORE);
     } else if (type == "snap") {
-      SimulateWinZKeyPress();
+      snap();
+    } else if (type == "unsnap") {
+      unsnap(number("x").value_or(0), number("y").value_or(0), number("width").value_or(0), number("height").value_or(0));
     } else if (type == "close") {
       // the page's own close: not asked again
       forceClose = true;

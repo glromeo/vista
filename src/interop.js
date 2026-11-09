@@ -48,6 +48,12 @@ function interop(opts) {
         snap() {
             webview.postMessage({type: "snap"});
         },
+        // closes the flyout snap() opened once the pointer is off it and off `button` - what opened it, a
+        // DOMRect or {x, y, width, height} in CSS px of the viewport - as when a maximize button is left
+        unsnap(button) {
+            const {x = 0, y = 0, width = 0, height = 0} = button ?? {};
+            webview.postMessage({type: "unsnap", payload: {x, y, width, height}});
+        },
         // closes the window, without asking onClose's handler - what the handler itself calls
         close() {
             webview.postMessage({type: "close"});
