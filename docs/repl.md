@@ -100,7 +100,9 @@ and exits 1 on any.
   so it doesn't need the window in front. It reaches an **unbounded popup** too, even past the window's
   edge (verified on Edge 156: a click on an option below the window fired its `click`). `--native` on
   `click`, `hover`, `scroll` and `drag` sends real mouse input to that point on screen instead, bringing
-  the window to the front first (with an Alt tap, which the page sees as a keystroke).
+  the window to the front first (with an Alt tap, which the page sees as a keystroke). A native `drag`
+  moves a few px before heading for its target, as a hand does: an OS drag whose first move already
+  leaves the window never starts.
 - `screenshot` (DevTools) shows an open unbounded popup where it is in the page, clipped to the
   viewport. `--screen` captures from the screen the window's client area and every visible window it
   owns - so an unbounded popup past the window's edge - and whatever covers them.

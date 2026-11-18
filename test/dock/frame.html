@@ -1,0 +1,18 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <title>frame</title>
+  <style>body { margin: 0; padding: 12px; font: 14px system-ui; }</style>
+</head>
+<body>
+  <!-- a docked web page for test/dock/run.sh: when it loaded tells whether it was reloaded, the field
+       whether what was typed in it survived -->
+  <p id="origin"></p>
+  <input id="field" aria-label="field">
+  <script>
+    window.loadedAt = performance.timeOrigin;
+    document.getElementById("origin").textContent = location.origin;
+  </script>
+</body>
+</html>

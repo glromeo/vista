@@ -7,6 +7,7 @@
 #include <shellscalingapi.h>
 #include <algorithm>
 #include <chrono>
+#include <cmath>
 #include <deque>
 #include <filesystem>
 #include <format>
@@ -2541,6 +2542,13 @@ std::string REPL::W::dispatch(const Words& words) {
     if (a.has("native")) {
       native(w, p);
       native(w, p, MOUSEEVENTF_LEFTDOWN);
+      // a few px first, as a hand moves: a drag whose first move already leaves the window never
+      // starts (the drop then goes nowhere), and a step can be a third of the screen
+      if (const double d = std::hypot(q.x - p.x, q.y - p.y); d > 0) {
+        const double k = std::min(1.0, 8 / d);
+        native(w, {p.x + (q.x - p.x) * k, p.y + (q.y - p.y) * k}, MOUSEEVENTF_MOVE);
+        std::this_thread::sleep_for(milliseconds(100));
+      }
       for (int s = 1; s <= STEPS; s++) native(w, step(s), MOUSEEVENTF_MOVE);
       native(w, q, MOUSEEVENTF_LEFTUP);
     } else {
