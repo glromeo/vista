@@ -150,6 +150,14 @@ shape "...and the other window's" $W2 "col([outline,*web$B_PORT] [*console,previ
 ok "...where it was" "normal $SEED" 1 window
 until_ok "Page A loads in its panel" ":$A_PORT/frame.html" 1 frames
 until_ok "Page B in the other window" ":$B_PORT/frame.html" $W2 frames
+
+# --- a reload of the main window doesn't open the other one again: it asks which are open first
+on 1 reload >/dev/null
+ok "the main window reloads" found 1 wait --timeout 20000 --selector "$(tab "$PAGE_A")"
+sleep 1
+report "...and opens no window again" "$([[ $(others | tr '\n' ' ') == "$W2 " ]] && echo 1)" "$("${V[@]}" windows)" "the main window and $W2"
+shape "...keeping its layout" 1 "row([files,*web$A_PORT,terminal] col([*main,readme] [*process]) [*chart])"
+until_ok "...and its page" ":$A_PORT/frame.html" 1 frames
 on 1 eval --frame "$(frame 1 $A_PORT)" 'document.getElementById("field").value = "typed"' >/dev/null
 A_LOADED=$(page 1 $A_PORT)
 ok "...and holds what was typed" "typed" 1 eval --frame "$(frame 1 $A_PORT)" 'document.getElementById("field").value'
