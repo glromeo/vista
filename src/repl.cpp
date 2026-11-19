@@ -1,9 +1,9 @@
 #include "repl.h"
+#include "capture.h"
 #include "webview.h"
 #include "logger.h"
 #include <wrl.h>
 #include <wincrypt.h>
-#include <wincodec.h>
 #include <shellscalingapi.h>
 #include <algorithm>
 #include <chrono>
@@ -1437,48 +1437,12 @@ struct REPL::W {
         reinterpret_cast<LPARAM>(&owned));
     std::this_thread::sleep_for(milliseconds(100));
     const int width = r.right - r.left, height = r.bottom - r.top;
-    HDC screen = GetDC(nullptr);
-    HDC mem = CreateCompatibleDC(screen);
-    BITMAPINFO bi{};
-    bi.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
-    bi.bmiHeader.biWidth = width;
-    bi.bmiHeader.biHeight = -height;
-    bi.bmiHeader.biPlanes = 1;
-    bi.bmiHeader.biBitCount = 32;
-    bi.bmiHeader.biCompression = BI_RGB;
-    void* bits = nullptr;
-    HBITMAP bmp = CreateDIBSection(screen, &bi, DIB_RGB_COLORS, &bits, nullptr, 0);
-    HGDIOBJ old = SelectObject(mem, bmp);
-    BitBlt(mem, 0, 0, width, height, screen, r.left, r.top, SRCCOPY | CAPTUREBLT);
-    SelectObject(mem, old);
-    DeleteDC(mem);
-    ReleaseDC(nullptr, screen);
-
-    HRESULT hr;
-    {
-      wil::com_ptr<IWICImagingFactory> factory;
-      wil::com_ptr<IWICStream> stream;
-      wil::com_ptr<IWICBitmapEncoder> encoder;
-      wil::com_ptr<IWICBitmapFrameEncode> frame;
-      wil::com_ptr<IWICBitmap> bitmap;
-      hr = CoCreateInstance(CLSID_WICImagingFactory, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&factory));
-      // WriteSource converts to whatever format the encoder settles on
-      if (SUCCEEDED(hr)) {
-        hr = factory->CreateBitmapFromMemory(width, height, GUID_WICPixelFormat32bppBGR, width * 4, width * height * 4,
-                                             static_cast<BYTE*>(bits), &bitmap);
-      }
-      if (SUCCEEDED(hr)) hr = factory->CreateStream(&stream);
-      if (SUCCEEDED(hr)) hr = stream->InitializeFromFilename(wide(file).c_str(), GENERIC_WRITE);
-      if (SUCCEEDED(hr)) hr = factory->CreateEncoder(GUID_ContainerFormatPng, nullptr, &encoder);
-      if (SUCCEEDED(hr)) hr = encoder->Initialize(stream.get(), WICBitmapEncoderNoCache);
-      if (SUCCEEDED(hr)) hr = encoder->CreateNewFrame(&frame, nullptr);
-      if (SUCCEEDED(hr)) hr = frame->Initialize(nullptr);
-      if (SUCCEEDED(hr)) hr = frame->WriteSource(bitmap.get(), nullptr);
-      if (SUCCEEDED(hr)) hr = frame->Commit();
-      if (SUCCEEDED(hr)) hr = encoder->Commit();
-    }
-    DeleteObject(bmp);
-    if (FAILED(hr)) throw Error(std::format("cannot write {}: {:#x}", file, static_cast<unsigned>(hr)));
+    const auto png = Vista::captureScreenPng(r);
+    if (png.empty()) throw Error("cannot capture the screen");
+    FILE* f = _wfopen(wide(file).c_str(), L"wb");
+    if (!f) throw Error("cannot write " + file);
+    fwrite(png.data(), 1, png.size(), f);
+    fclose(f);
     return std::format("{} {}x{} (screen px, at {},{})", file, width, height, r.left, r.top);
   }
 

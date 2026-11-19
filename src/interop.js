@@ -7,6 +7,9 @@ function interop(opts) {
     const {metrics} = webview.hostObjects;
     const placementListeners = new Set();
     let closeHandler = null;
+    // takeDragImage() calls waiting for the screen to be taken, in order, and showDragImage()'s listener
+    const taking = [];
+    let awayListener = null;
 
     // what the window sends the page: where it is, and that it is asked to close
     webview.addEventListener("message", ({data}) => {
@@ -15,6 +18,10 @@ function interop(opts) {
             placementListeners.forEach(listener => listener(data.payload));
         } else if (data?.type === "closing") {
             closeHandler?.();
+        } else if (data?.type === "dragImageTaken") {
+            taking.shift()?.();
+        } else if (data?.type === "dragImageAway") {
+            awayListener?.(!!data.payload?.away);
         }
     });
 
@@ -26,6 +33,28 @@ function interop(opts) {
         placement: null,
         getProcessInfos() {
             return new Promise(resolve => metrics.getProcessInfos(json => resolve(JSON.parse(json))));
+        },
+        // a dragged tab past the window. showDragImage(away) as the drag starts: `away(true)` as the
+        // cursor leaves the window, `away(false)` as it comes back. takeDragImage() then - the first time
+        // it is away - takes what is on the screen in `rect` - a DOMRect or {x, y, width, height} in CSS
+        // px of the viewport - `scale` times its size, the pointer at `atX`, `atY` in it, cut to `shapes`
+        // ([{x, y, width, height, radius}] in CSS px of the rect; none for all of it), resolving once
+        // taken: what is there may move then. It shows solid, following the cursor while it is off this
+        // window, until hideDragImage() or the button's release
+        takeDragImage(rect, scale = 1, atX = 0, atY = 0, shapes = []) {
+            const {x = 0, y = 0, width = 0, height = 0} = rect ?? {};
+            return new Promise(resolve => {
+                taking.push(resolve);
+                webview.postMessage({type: "takeDragImage", payload: {x, y, width, height, scale, atX, atY, shapes}});
+            });
+        },
+        showDragImage(away) {
+            awayListener = typeof away === "function" ? away : null;
+            webview.postMessage({type: "showDragImage"});
+        },
+        hideDragImage() {
+            awayListener = null;
+            webview.postMessage({type: "hideDragImage"});
         },
         dragStart(e) {
             webview.postMessage({type: "dragstart", payload: {startX: e.screenX, startY: e.screenY}});

@@ -23,6 +23,7 @@ add_library(vista
         "${SRC_DIR}/resources.cpp"
         "${SRC_DIR}/interop.cpp"
         "${SRC_DIR}/repl.cpp"
+        "${SRC_DIR}/capture.cpp"
 )
 
 target_include_directories(vista

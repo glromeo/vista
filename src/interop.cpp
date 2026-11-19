@@ -5,6 +5,7 @@
 #include <shlwapi.h>
 #include <string>
 #include <wrl.h>
+#include <algorithm>
 #include <cmath>
 #include <dispex.h>
 #include <optional>
@@ -362,6 +363,29 @@ void WebView::onJsonWebMessage(const wchar_t *txt) const {
         }
       }
       open(width, height, std::move(state), std::move(url), placement);
+    } else if (type == "takeDragImage") {
+      const auto real = [&payload](const char *name) {
+        return payload.HasMember(name) && payload[name].IsNumber() ? payload[name].GetDouble() : 0.0;
+      };
+      std::vector<DragShape> shapes;
+      if (payload.HasMember("shapes") && payload["shapes"].IsArray()) {
+        for (const auto &shape : payload["shapes"].GetArray()) {
+          if (!shape.IsObject()) continue;
+          const auto of = [&shape](const char *name) {
+            return shape.HasMember(name) && shape[name].IsNumber() ? shape[name].GetDouble() : 0.0;
+          };
+          shapes.push_back({of("x"), of("y"), of("width"), of("height"), of("radius")});
+        }
+      }
+      takeDragImage(number("x").value_or(0), number("y").value_or(0), number("width").value_or(0), number("height").value_or(0),
+                    payload.HasMember("scale") && payload["scale"].IsNumber() ? payload["scale"].GetDouble() : 1.0,
+                    real("atX"), real("atY"), shapes);
+      // taken: the page may move what it showed there
+      view->PostWebMessageAsJson(L"{\"type\":\"dragImageTaken\"}");
+    } else if (type == "showDragImage") {
+      showDragImage();
+    } else if (type == "hideDragImage") {
+      hideDragImage();
     }
   }
 }

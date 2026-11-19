@@ -13,6 +13,7 @@
 #include <windows.h>
 #include <wil/com.h>
 #include "WebView2.h"
+#include "capture.h"
 
 enum {
   WM_READY = WM_APP + 1,
@@ -28,6 +29,15 @@ constexpr UINT_PTR SHOW_TIMER = 2;
 // How often unsnap() checks whether the pointer has left the Snap Layouts flyout and the button
 constexpr UINT SNAP_POLL_MS = 100;
 constexpr UINT_PTR SNAP_TIMER = 3;
+// While a drag image shows: it follows the cursor, which the mouse hook sees move only with input -
+// not with SetCursorPos - and goes once the button is up, whether or not the page says so
+constexpr UINT DRAG_IMAGE_POLL_MS = 10;
+constexpr UINT_PTR DRAG_IMAGE_TIMER = 4;
+
+// A rounded rect the page drew, in CSS px: what a drag image is cut to
+struct DragShape {
+  double x = 0, y = 0, width = 0, height = 0, radius = 0;
+};
 
 // A window's normal (restored) rect in physical pixels, and whether it is maximized - what
 // Get/SetWindowPlacement keep, so a maximized window restores to the size it had
@@ -130,6 +140,33 @@ class WebView {
   void snap() const;
   // `button` in CSS px of the viewport, empty for none
   void unsnap(double x, double y, double width, double height) const;
+
+  // A dragged dock tab's picture outside its window: the page draws the dragged tab itself while the
+  // cursor is over the window, and can't past it. A picture of the panel, taken the first time the
+  // cursor leaves, is shown solid - Chromium draws an HTML5 drag image translucent, faded at the edges - in a window of
+  // its own following the cursor while it is anywhere else, cut to the shapes the page drew. Layered
+  // and transparent, that window is not hit-tested, so the drop still goes to what is under the cursor
+  mutable Vista::ScreenBitmap dragImage;      // UI thread
+  mutable POINT dragImageAt{};                // UI thread: where the cursor is on the picture, px
+  mutable std::vector<RECT> dragImageShape;   // UI thread: rounded rects on the picture, px...
+  mutable std::vector<int> dragImageRadius;   // ...and their corners' radii
+  mutable HWND dragImageWindow = nullptr;
+  mutable HHOOK dragImageHook = nullptr;      // WH_MOUSE_LL, while it is shown
+  mutable bool dragImageReleased = false;     // the button is up: the drag is over, though the page hasn't said so
+  mutable bool dragImageTracking = false;     // between showDragImage() and hideDragImage()
+  mutable bool dragImageAway = false;         // the cursor is off this window, as last told to the page
+  // the rect and the pointer's place in it (`atX`, `atY`) in CSS px of the viewport; `scale` times its
+  // size; `shapes` in CSS px of the rect, none for all of it
+  void takeDragImage(int x, int y, int width, int height, double scale, double atX, double atY,
+                     const std::vector<DragShape>& shapes) const;
+  // a drag starts: the cursor is followed, and the page told {type: "dragImageAway", payload: {away}} as
+  // it leaves this window and comes back - the first time, it takes the picture shown while it is away
+  void showDragImage() const;
+  void hideDragImage() const;
+  void applyDragImage() const;
+  void followDragImage(POINT cursor) const;  // puts it at the cursor, shown unless over this window
+  void checkDragImage() const;               // DRAG_IMAGE_TIMER
+  static LRESULT CALLBACK onDragImageMouse(int code, WPARAM wParam, LPARAM lParam);
   void checkSnap() const;  // SNAP_TIMER: closes the flyout once the pointer is off it and the button
 
   // Opens another window at the cursor - or at `placement` - owned by the registry until joinAll()
