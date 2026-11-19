@@ -7,7 +7,8 @@
 #   test/dock/run.sh
 #   test/dock/run.sh build/bin/Release D:/Workspace/wizkit/packages/desktop/vista/build
 # test_main runs from a copy in a temporary folder: WebView2 keeps its profile next to the exe, so the
-# test starts from a fresh one and leaves the demo's saved workspace alone. It moves the mouse and
+# test starts from a fresh one and leaves the demo's saved workspace alone. The demo is served from a
+# copy there too, with test/dock/frame.html beside it: the page docked from the app's own origin. It moves the mouse and
 # brings its windows to the front: leave the mouse alone while it runs.
 # Prints each failure, and a count; exits 1 on any failure.
 set -u
@@ -17,9 +18,12 @@ DEMO=${2:-D:/Workspace/wizkit/packages/desktop/vista/build}
 PAGES=$(cygpath -w "$PWD/test/dock")
 TMP=$(mktemp -d)
 cp "$BIN/test_main.exe" "$TMP/"
+cp -r "$DEMO" "$TMP/web" && cp test/dock/frame.html "$TMP/web/"
+WEB=$(cygpath -m "$TMP/web")
 V=("$BIN/vistactl.exe" -n dock-test)
 A_PORT=18441  # Page A, docked in the main window
 B_PORT=18442  # Page B, in the other one
+# Page C, beside it, is served with the app: https://web.local/frame.html
 
 PY=$(command -v python || command -v python3) || { echo "needs Python, to serve the docked pages"; exit 1; }
 SERVERS=()
@@ -29,7 +33,7 @@ for port in $A_PORT $B_PORT; do
 done
 APP=
 start() {
-  "$TMP/test_main.exe" --repl=dock-test "$DEMO" index.html >>"$TMP/app.log" 2>&1 &
+  "$TMP/test_main.exe" --repl=dock-test "$WEB" index.html >>"$TMP/app.log" 2>&1 &
   APP=$!
 }
 cleanup() {
@@ -76,11 +80,12 @@ until_ok() {
   report "$name" "$([[ $out == *"$expected"* ]] && echo 1)" "$out" "$expected"
 }
 
-# a window's layout in one line: row(...)/col(...) of [tabs], * on the active one, a page as webPORT
+# a window's layout in one line: row(...)/col(...) of [tabs], * on the active one, a page as webPORT,
+# the app's own as webLocal
 SHAPE='(function s(n) {
   n ??= document.querySelector(".wk-dock-layout > [data-node]");
   if (n.classList.contains("wk-dock-stack")) return "[" + [...n.querySelectorAll(":scope > header .wk-dock-tab")]
-    .map(t => (t.classList.contains("active") ? "*" : "") + t.dataset.panel.replace(/^web:.*:(\d+)\/.*$/, "web$1")).join(",") + "]";
+    .map(t => (t.classList.contains("active") ? "*" : "") + t.dataset.panel.replace(/^web:.*:(\d+)\/.*$/, "web$1").replace(/^web:https:\/\/web\.local\/.*$/, "webLocal")).join(",") + "]";
   return (n.classList.contains("row") ? "row(" : "col(") + [...n.children].filter(c => c.dataset.node).map(c => s(c)).join(" ") + ")";
 })()'
 shape() { until_ok "$1" "\"$3\"" "$2" eval "$SHAPE"; }
@@ -104,8 +109,9 @@ tab() { echo ".wk-dock-tab[data-panel=\"$1\"]"; }
 body() { echo ".wk-dock-stack:has(.wk-dock-tab[data-panel=\"$1\"]) > .wk-dock-body"; }
 PAGE_A="web:http://127.0.0.1:$A_PORT/frame.html"
 PAGE_B="web:http://127.0.0.1:$B_PORT/frame.html"
-# the frame showing a page, by its number in `frames`
-frame() { on "$1" frames | grep -m1 ":$2/frame.html" | awk '{print $1}'; }
+PAGE_C="web:https://web.local/frame.html"
+# frame <window> <port, or web.local>: the frame showing a page, by its number in `frames`
+frame() { on "$1" frames | grep -m1 "$2/frame.html" | awk '{print $1}'; }
 # what a page says: when it loaded, and what its field holds
 page() { on "$1" eval --frame "$(frame "$1" "$2")" 'loadedAt + " " + document.getElementById("field").value' | tr -d '"'; }
 # on_screen <window>: whether all of it is within its screen's work area
@@ -130,7 +136,7 @@ SEED=$(on 1 eval "(() => {
     sp('column', [st([p('main', 'main.tsx'), p('readme', 'README.md')]), st([p('process', 'Process')])], [0.7, 0.3]),
     st([p('chart', 'Chart')])
   ], [0.35, 0.45, 0.2]);
-  const other = sp('column', [st([p('outline', 'Outline'), p('$PAGE_B', 'Page B')], '$PAGE_B'), st([p('console', 'Console'), p('preview', 'Preview')])]);
+  const other = sp('column', [st([p('outline', 'Outline'), p('$PAGE_B', 'Page B')], '$PAGE_B'), st([p('console', 'Console'), p('preview', 'Preview'), p('$PAGE_C', 'Page C')])]);
   // side by side in the upper part of the screen, the desktop showing below them for a tear-off
   const k = devicePixelRatio, left = screen.availLeft * k, top = screen.availTop * k;
   const width = Math.round(screen.availWidth * k * 0.42), height = Math.round(screen.availHeight * k * 0.55);
@@ -148,7 +154,7 @@ W2=3
 
 # --- restored
 shape "the main window's layout is restored" 1 "row([files,*web$A_PORT,terminal] col([*main,readme] [*process]) [*chart])"
-shape "...and the other window's" $W2 "col([outline,*web$B_PORT] [*console,preview])"
+shape "...and the other window's" $W2 "col([outline,*web$B_PORT] [*console,preview,webLocal])"
 ok "...where it was" "normal $SEED" 1 window
 until_ok "Page A loads in its panel" ":$A_PORT/frame.html" 1 frames
 until_ok "Page B in the other window" ":$B_PORT/frame.html" $W2 frames
@@ -199,9 +205,23 @@ on 1 click "$(tab terminal)" >/dev/null
 on 1 click ".wk-dock-stack:has($(tab terminal).active) .wk-dock-toolbar button" >/dev/null
 until_ok "a panel's toolbar works on its panel: the terminal counts" "count\\n6" 1 eval "document.querySelector('$(body terminal) > .wk-dock-content:not([hidden])').textContent"
 
+# --- a page of the app's own origin, in the other window
+on $W2 click "$(tab "$PAGE_C")" >/dev/null
+until_ok "a page of the app's origin loads in its panel" "web.local/frame.html" $W2 frames
+ok "...and reaches its window's chrome.vista, through top" '"function"' $W2 eval --frame "$(frame $W2 web.local)" 'typeof top.chrome.vista.open'
+on $W2 eval --frame "$(frame $W2 web.local)" 'document.getElementById("field").value = "same"' >/dev/null
+C_LOADED=$(page $W2 web.local)
+on $W2 click "$(tab console)" >/dev/null
+on $W2 click "$(tab "$PAGE_C")" >/dev/null
+shape "...shown again" $W2 "col([outline,*web$B_PORT] [console,preview,*webLocal])"
+ok "...not reloaded by a tab switch" "$C_LOADED" $W2 eval --frame "$(frame $W2 web.local)" 'loadedAt + " " + document.getElementById("field").value'
+drag $W2 "$(xy $W2 "$(tab "$PAGE_C")")" "$(xy $W2 "$(body outline)")"
+shape "...moved to another stack" $W2 "col([outline,web$B_PORT,*webLocal] [*console,preview])"
+ok "...nor by the move" "$C_LOADED" $W2 eval --frame "$(frame $W2 web.local)" 'loadedAt + " " + document.getElementById("field").value'
+
 # --- between windows
 drag 1 "$(xy 1 "$(tab terminal)")" "$(xy_from 1 $W2 "$(body console)")"
-shape "a tab dragged into another window docks there" $W2 "col([outline,*web$B_PORT] [console,preview,*terminal])"
+shape "a tab dragged into another window docks there" $W2 "col([outline,web$B_PORT,*webLocal] [console,preview,*terminal])"
 shape "...and leaves the window it came from" 1 "row([*files,readme] col([main,*web$A_PORT] [*process]) [*chart])"
 ok "...with what its panel keeps: the count" "count\\n6" $W2 eval "document.querySelector('$(body terminal) > .wk-dock-content:not([hidden])').textContent"
 
@@ -257,7 +277,7 @@ shape "a middle click closes a tab" 1 "row([readme,*chart] [main,*web$A_PORT])"
 on $W2 eval 'chrome.vista.requestClose()' >/dev/null
 for i in $(seq 30); do others | grep -qx "$W2" || break; sleep 0.1; done
 report "closing the other window" "$(others | grep -qx "$W2" || echo 1)" "$("${V[@]}" windows)" "no window $W2"
-shape "...hands its panels to the main window" 1 "row([readme,chart,outline,web$B_PORT,console,preview,*terminal] [main,*web$A_PORT])"
+shape "...hands its panels to the main window" 1 "row([readme,chart,outline,web$B_PORT,webLocal,console,preview,*terminal] [main,*web$A_PORT])"
 
 # --- after a restart
 LAST=$(on 1 eval "$SHAPE")
