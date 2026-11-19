@@ -6,6 +6,8 @@
 #include <functional>
 #include <mutex>
 #include <vector>
+#include <dwmapi.h>
+#include <ole2.h>
 #include <shlwapi.h>
 #include <wrl.h>
 
@@ -178,6 +180,11 @@ LRESULT CALLBACK WebView::WndProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lPa
       logger.debug("Window destroyed");
       self->closed = true;
       self->hideDragImage();
+      if (self->dragImageWindow) {
+        RevokeDragDrop(self->dragImageWindow);
+        DestroyWindow(self->dragImageWindow);
+        self->dragImageWindow = nullptr;
+      }
       PostQuitMessage(0);
       self->onClose();
       return TRUE;
@@ -270,6 +277,44 @@ void WebView::dragMove(int dragX, int dragY) const {
   );
 }
 
+// What takes a dragged tab dropped on the drag image's window, over another application's window: a
+// move, so the cursor says so and the page tears the tab off, as it would on a refused drop
+class DragImageTarget : public RuntimeClass<RuntimeClassFlags<ClassicCom>, IDropTarget> {
+  static DWORD effect(DWORD allowed) { return allowed & DROPEFFECT_MOVE ? DROPEFFECT_MOVE : DROPEFFECT_NONE; }
+
+public:
+  STDMETHODIMP DragEnter(IDataObject*, DWORD, POINTL, DWORD* allowed) override {
+    *allowed = effect(*allowed);
+    return S_OK;
+  }
+  STDMETHODIMP DragOver(DWORD, POINTL, DWORD* allowed) override {
+    *allowed = effect(*allowed);
+    return S_OK;
+  }
+  STDMETHODIMP DragLeave() override { return S_OK; }
+  STDMETHODIMP Drop(IDataObject*, DWORD, POINTL, DWORD* allowed) override {
+    *allowed = effect(*allowed);
+    return S_OK;
+  }
+};
+
+// The top-level window under the cursor other than `skip` - the drag image's, hit-tested while it is
+// the drop target: WindowFromPoint, or the first window below it in z-order that has the point
+static HWND rootUnder(POINT cursor, HWND skip) {
+  if (HWND under = WindowFromPoint(cursor)) {
+    if (HWND root = GetAncestor(under, GA_ROOT); root != skip) return root;
+  }
+  for (HWND w = GetWindow(skip, GW_HWNDNEXT); w; w = GetWindow(w, GW_HWNDNEXT)) {
+    if (!IsWindowVisible(w)) continue;
+    const LONG_PTR ex = GetWindowLongPtrW(w, GWL_EXSTYLE);
+    if ((ex & WS_EX_LAYERED) && (ex & WS_EX_TRANSPARENT)) continue;
+    BOOL cloaked = FALSE;
+    DwmGetWindowAttribute(w, DWMWA_CLOAKED, &cloaked, sizeof cloaked);
+    if (RECT r{}; !cloaked && GetWindowRect(w, &r) && PtInRect(&r, cursor)) return w;
+  }
+  return nullptr;
+}
+
 // The window showing a drag image whose hook is installed on this thread: a low-level mouse hook is
 // called on the thread that installed it
 static thread_local const WebView* dragImageOwner = nullptr;
@@ -283,7 +328,7 @@ LRESULT CALLBACK WebView::onDragImageMouse(int code, WPARAM wParam, LPARAM lPara
     } else if (wParam == WM_LBUTTONUP) {
       // the drag is over: hidden now, the hook removed by the timer, outside it
       self->dragImageReleased = true;
-      ShowWindow(self->dragImageWindow, SW_HIDE);
+      if (!self->dragImageTarget) ShowWindow(self->dragImageWindow, SW_HIDE);
     }
   }
   return CallNextHookEx(nullptr, code, wParam, lParam);
@@ -292,9 +337,17 @@ LRESULT CALLBACK WebView::onDragImageMouse(int code, WPARAM wParam, LPARAM lPara
 void WebView::followDragImage(POINT cursor) const {
   if (dragImageReleased) return;
   // over this window the page draws the tab itself. WindowFromPoint passes through the drag image's
-  // own window, layered and transparent; the view's windows are this one's children
-  HWND under = WindowFromPoint(cursor);
-  const bool away = !(under && GetAncestor(under, GA_ROOT) == hWnd);
+  // own window while it is layered and transparent; the view's windows are this one's children
+  HWND under = rootUnder(cursor, dragImageWindow);
+  bool away = under != hWnd;
+  // or where the window would cut what the page draws: the picture, the same size, takes over there
+  if (RECT client{}; !away && dragImage && GetClientRect(hWnd, &client)) {
+    MapWindowPoints(hWnd, nullptr, reinterpret_cast<POINT*>(&client), 2);
+    const LONG left = cursor.x - dragImageAt.x, top = cursor.y - dragImageAt.y;
+    const RECT picture{left, top, left + dragImage.width, top + dragImage.height};
+    RECT within{};
+    away = !IntersectRect(&within, &picture, &client) || !EqualRect(&within, &picture);
+  }
   if (away != dragImageAway) {
     // the page hides its own, and takes the picture the first time
     dragImageAway = away;
@@ -302,6 +355,21 @@ void WebView::followDragImage(POINT cursor) const {
                                     : L"{\"type\":\"dragImageAway\",\"payload\":{\"away\":false}}");
   }
   if (!dragImageWindow) return;
+  // over no window of this app - the desktop, another application - the drop is the picture's
+  bool target = away && dragImage && under;
+  if (target) {
+    for (const WebView* window : windows()) {
+      if (window->hWnd == under) {
+        target = false;
+        break;
+      }
+    }
+  }
+  if (target != dragImageTarget) {
+    dragImageTarget = target;
+    const LONG_PTR ex = GetWindowLongPtrW(dragImageWindow, GWL_EXSTYLE);
+    SetWindowLongPtrW(dragImageWindow, GWL_EXSTYLE, target ? ex & ~WS_EX_TRANSPARENT : ex | WS_EX_TRANSPARENT);
+  }
   const bool shown = away && dragImage;
   SetWindowPos(dragImageWindow, HWND_TOPMOST, cursor.x - dragImageAt.x, cursor.y - dragImageAt.y, 0, 0,
                SWP_NOSIZE | SWP_NOACTIVATE | (shown ? SWP_SHOWWINDOW : SWP_HIDEWINDOW));
@@ -393,6 +461,10 @@ void WebView::showDragImage() const {
     });
     dragImageWindow = CreateWindowExW(WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_TOPMOST,
                                       cnDragImage, L"", WS_POPUP, 0, 0, 0, 0, hWnd, nullptr, gInstance, nullptr);
+    // a drop target needs OLE on the thread; COM's apartment is already this one's
+    OleInitialize(nullptr);
+    if (dragImageWindow) RegisterDragDrop(dragImageWindow, Make<DragImageTarget>().Get());
+    dragImageTarget = false;
   }
   dragImageReleased = false;
   dragImageAway = false;
@@ -413,6 +485,12 @@ void WebView::hideDragImage() const {
     dragImageHook = nullptr;
     if (dragImageOwner == this) dragImageOwner = nullptr;
   }
-  if (dragImageWindow) ShowWindow(dragImageWindow, SW_HIDE);
+  if (dragImageWindow) {
+    ShowWindow(dragImageWindow, SW_HIDE);
+    if (dragImageTarget) {
+      dragImageTarget = false;
+      SetWindowLongPtrW(dragImageWindow, GWL_EXSTYLE, GetWindowLongPtrW(dragImageWindow, GWL_EXSTYLE) | WS_EX_TRANSPARENT);
+    }
+  }
   dragImage = {};
 }

@@ -142,10 +142,12 @@ class WebView {
   void unsnap(double x, double y, double width, double height) const;
 
   // A dragged dock tab's picture outside its window: the page draws the dragged tab itself while the
-  // cursor is over the window, and can't past it. A picture of the panel, taken the first time the
-  // cursor leaves, is shown solid - Chromium draws an HTML5 drag image translucent, faded at the edges - in a window of
+  // cursor is over the window, and can't past it. A picture of it, taken as the drag starts, is shown
+  // solid - from where the window would cut the page's - - Chromium draws an HTML5 drag image translucent, faded at the edges - in a window of
   // its own following the cursor while it is anywhere else, cut to the shapes the page drew. Layered
-  // and transparent, that window is not hit-tested, so the drop still goes to what is under the cursor
+  // and transparent, that window is not hit-tested, so the drop still goes to what is under the cursor -
+  // but over another application's window, which would refuse it (the no-drop cursor, though the tab
+  // tears off), it is hit-tested and takes the drop itself as a move
   mutable Vista::ScreenBitmap dragImage;      // UI thread
   mutable POINT dragImageAt{};                // UI thread: where the cursor is on the picture, px
   mutable std::vector<RECT> dragImageShape;   // UI thread: rounded rects on the picture, px...
@@ -154,7 +156,8 @@ class WebView {
   mutable HHOOK dragImageHook = nullptr;      // WH_MOUSE_LL, while it is shown
   mutable bool dragImageReleased = false;     // the button is up: the drag is over, though the page hasn't said so
   mutable bool dragImageTracking = false;     // between showDragImage() and hideDragImage()
-  mutable bool dragImageAway = false;         // the cursor is off this window, as last told to the page
+  mutable bool dragImageAway = false;         // the cursor is off this window or the picture past its edge, as last told to the page
+  mutable bool dragImageTarget = false;       // hit-tested, the drop target: over no window of this app
   // the rect and the pointer's place in it (`atX`, `atY`) in CSS px of the viewport; `scale` times its
   // size; `shapes` in CSS px of the rect, none for all of it
   void takeDragImage(int x, int y, int width, int height, double scale, double atX, double atY,
