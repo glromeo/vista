@@ -108,6 +108,8 @@ PAGE_B="web:http://127.0.0.1:$B_PORT/frame.html"
 frame() { on "$1" frames | grep -m1 ":$2/frame.html" | awk '{print $1}'; }
 # what a page says: when it loaded, and what its field holds
 page() { on "$1" eval --frame "$(frame "$1" "$2")" 'loadedAt + " " + document.getElementById("field").value' | tr -d '"'; }
+# on_screen <window>: whether all of it is within its screen's work area
+ON_SCREEN='screenX >= screen.availLeft && screenY >= screen.availTop && screenX + outerWidth <= screen.availLeft + screen.availWidth + 1 && screenY + outerHeight <= screen.availTop + screen.availHeight + 1 || [screenX, screenY, outerWidth, outerHeight, screen.availLeft, screen.availTop, screen.availWidth, screen.availHeight].join()'
 others() { "${V[@]}" windows | grep -v '^\*' | awk '{print $1}'; }
 
 # --- the seeded workspace: two windows side by side, each with a page among its panels
@@ -215,6 +217,7 @@ done
 report "a tab dropped on the desktop opens a window of its own" "$([[ -n $W3 ]] && echo 1)" "$("${V[@]}" windows)" "a window besides 1 and $W2"
 if [[ -n $W3 ]]; then
   shape "...holding just that panel" "$W3" "[*chart]"
+  until_ok "...all of it on screen, though dropped near the screen's bottom" true "$W3" eval "$ON_SCREEN"
   shape "...gone from the window it came from" 1 "row([*files,readme] col([main,*web$A_PORT] [*process]))"
   drag "$W3" "$(xy "$W3" "$(tab chart)")" "$(xy_from "$W3" 1 "$(body files)")"
   shape "a torn-off panel dragged back docks there" 1 "row([files,readme,*chart] col([main,*web$A_PORT] [*process]))"
@@ -222,9 +225,9 @@ if [[ -n $W3 ]]; then
   report "...and its window, left empty, closes" "$(others | grep -qx "$W3" || echo 1)" "$("${V[@]}" windows)" "no window $W3"
 fi
 
-# across the other window, then out past it - most likely onto another application, which takes no
-# tab: one that takes text would have taken the title, and the tab would not have torn off. On a
-# failure, what the drag ended with: where, its drop effect, and the source window's left and width
+# across the other window, then out past it - most likely onto another application, which may claim
+# the drop: the tab tears off all the same, no layout having docked it. On a failure, what the drag
+# ended with: where, its drop effect, and the source window's left and width
 before=$(others)
 p=$(on $W2 eval '[screenX + outerWidth + 40, screenY + outerHeight / 2].map(Math.round).join(",")' | tr -d '"')
 o=$(on 1 eval '[screenX, screenY].join(",")' | tr -d '"')
@@ -240,6 +243,7 @@ report "a tab dragged across another window and dropped past it opens a window o
   "$("${V[@]}" windows; on 1 eval 'window.__end')" "a window besides 1 and $W2"
 if [[ -n $W4 ]]; then
   shape "...holding just that panel" "$W4" "[*chart]"
+  until_ok "...all of it on screen, though dropped near the screen's right edge" true "$W4" eval "$ON_SCREEN"
   drag "$W4" "$(xy "$W4" "$(tab chart)")" "$(xy_from "$W4" 1 "$(body files)")"
   shape "...which docks back" 1 "row([files,readme,*chart] col([main,*web$A_PORT] [*process]))"
   for i in $(seq 30); do others | grep -qx "$W4" || break; sleep 0.1; done

@@ -2,6 +2,7 @@
 #include "logger.h"
 #include "repl.h"
 #include <WebView2EnvironmentOptions.h>
+#include <algorithm>
 #include <filesystem>
 #include <format>
 #include <functional>
@@ -191,6 +192,14 @@ void WebView::open(int width, int height, std::wstring state, std::wstring url, 
   // with the cursor over the new window's title bar
   POINT cursor{};
   GetCursorPos(&cursor);
+  // all of it on the cursor's screen: dropped near an edge, it would hang off it, maybe its title
+  // bar too
+  MONITORINFO monitor{sizeof monitor};
+  GetMonitorInfoW(MonitorFromPoint(cursor, MONITOR_DEFAULTTONEAREST), &monitor);
+  const RECT &work = monitor.rcWork;
+  const int fitW = std::min<int>(w, work.right - work.left), fitH = std::min<int>(h, work.bottom - work.top);
+  const int x = std::clamp<int>(cursor.x - static_cast<int>(48 * scale), work.left, work.right - fitW);
+  const int y = std::clamp<int>(cursor.y - static_cast<int>(16 * scale), work.top, work.bottom - fitH);
 
   if (url.empty()) {
     wil::unique_cotaskmem_string source;
@@ -199,10 +208,10 @@ void WebView::open(int width, int height, std::wstring state, std::wstring url, 
   }
 
   auto window = std::make_unique<WebView>(Options{
-      .width = w,
-      .height = h,
-      .x = cursor.x - static_cast<int>(48 * scale),
-      .y = cursor.y - static_cast<int>(16 * scale),
+      .width = fitW,
+      .height = fitH,
+      .x = x,
+      .y = y,
       .webRoot = opts.webRoot,
       .state = std::move(state),
       .placement = placement,
