@@ -34,11 +34,6 @@ constexpr UINT_PTR SNAP_TIMER = 3;
 constexpr UINT DRAG_IMAGE_POLL_MS = 10;
 constexpr UINT_PTR DRAG_IMAGE_TIMER = 4;
 
-// A rounded rect the page drew, in CSS px: what a drag image is cut to
-struct DragShape {
-  double x = 0, y = 0, width = 0, height = 0, radius = 0;
-};
-
 // A window's normal (restored) rect in physical pixels, and whether it is maximized - what
 // Get/SetWindowPlacement keep, so a maximized window restores to the size it had
 struct Placement {
@@ -141,33 +136,32 @@ class WebView {
   // `button` in CSS px of the viewport, empty for none
   void unsnap(double x, double y, double width, double height) const;
 
-  // A dragged dock tab's picture outside its window: the page draws the dragged tab itself while the
-  // cursor is over the window, and can't past it. A picture of it, taken as the drag starts, is shown
-  // solid - from where the window would cut the page's - - Chromium draws an HTML5 drag image translucent, faded at the edges - in a window of
-  // its own following the cursor while it is anywhere else, cut to the shapes the page drew. Layered
-  // and transparent, that window is not hit-tested, so the drop still goes to what is under the cursor -
-  // but over another application's window, which would refuse it (the no-drop cursor, though the tab
-  // tears off), it is hit-tested and takes the drop itself as a move
-  mutable Vista::ScreenBitmap dragImage;      // UI thread
-  mutable POINT dragImageAt{};                // UI thread: where the cursor is on the picture, px
-  mutable std::vector<RECT> dragImageShape;   // UI thread: rounded rects on the picture, px...
-  mutable std::vector<int> dragImageRadius;   // ...and their corners' radii
+  // A dragged dock tab where the page can't draw it. The page draws the tab under the cursor itself;
+  // a picture of it, taken as the drag starts, takes over wherever the window would cut that - the
+  // cursor off the window, or near enough its edge - shown solid (Chromium draws an HTML5 drag image
+  // translucent, faded at the edges) in a window of its own that follows the cursor. Layered and
+  // transparent, that window isn't hit-tested, so the drop goes to what is under the cursor; but over
+  // no window of this app - the desktop, another application, which refuse the drop, showing the
+  // no-drop cursor though the tab tears off there - it is hit-tested and takes the drop as a move
+  mutable Vista::ScreenBitmap dragImage;      // UI thread, as all of these
+  mutable POINT dragImageAt{};                // where the cursor is on the picture, px
+  mutable int dragImageRadius = 0;            // its corners', px
   mutable HWND dragImageWindow = nullptr;
-  mutable HHOOK dragImageHook = nullptr;      // WH_MOUSE_LL, while it is shown
+  mutable HHOOK dragImageHook = nullptr;      // WH_MOUSE_LL, during the drag
+  mutable bool dragImageDragging = false;     // between showDragImage() and hideDragImage()
   mutable bool dragImageReleased = false;     // the button is up: the drag is over, though the page hasn't said so
-  mutable bool dragImageTracking = false;     // between showDragImage() and hideDragImage()
-  mutable bool dragImageAway = false;         // the cursor is off this window or the picture past its edge, as last told to the page
-  mutable bool dragImageTarget = false;       // hit-tested, the drop target: over no window of this app
-  // the rect and the pointer's place in it (`atX`, `atY`) in CSS px of the viewport; `scale` times its
-  // size; `shapes` in CSS px of the rect, none for all of it
-  void takeDragImage(int x, int y, int width, int height, double scale, double atX, double atY,
-                     const std::vector<DragShape>& shapes) const;
-  // a drag starts: the cursor is followed, and the page told {type: "dragImageAway", payload: {away}} as
-  // it leaves this window and comes back - the first time, it takes the picture shown while it is away
+  mutable bool dragImageAway = false;         // the picture shows rather than the page's tab, as last told to the page
+  mutable bool dragImageTarget = false;       // hit-tested, the drop target
+  // a drag starts: the cursor is followed, the page told {type: "dragImageAway", payload: {away}} as the
+  // picture takes over from its tab and back
   void showDragImage() const;
   void hideDragImage() const;
-  void applyDragImage() const;
-  void followDragImage(POINT cursor) const;  // puts it at the cursor, shown unless over this window
+  // the picture: the rect and the cursor on it (`atX`, `atY`) in CSS px of the viewport, its corners'
+  // `radius` in CSS px
+  void takeDragImage(double x, double y, double width, double height, double atX, double atY, double radius) const;
+  void applyDragImage() const;               // into its window
+  void followDragImage(POINT cursor) const;  // at the cursor, shown while away
+  void targetDragImage(bool target) const;
   void checkDragImage() const;               // DRAG_IMAGE_TIMER
   static LRESULT CALLBACK onDragImageMouse(int code, WPARAM wParam, LPARAM lParam);
   void checkSnap() const;  // SNAP_TIMER: closes the flyout once the pointer is off it and the button

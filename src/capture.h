@@ -19,12 +19,11 @@ struct ScreenBitmap {
   explicit operator bool() const { return bitmap != nullptr; }
 };
 
-// What is on the screen in `r` (physical px, screen coordinates), `width` x `height` - scaled if that
-// differs from the rect's size. Taken from the screen, so with everything drawn there: iframes, GPU
-// content, a popup's own window. Empty if it fails.
-ScreenBitmap captureScreen(const RECT& r, int width, int height);
+// What is on the screen in `r` (physical px, screen coordinates). Taken from the screen, so with
+// everything drawn there: iframes, GPU content, a popup's own window. Empty if it fails.
+ScreenBitmap captureScreen(const RECT& r);
 
-// The same, as a PNG at the rect's size; empty if it fails. Needs COM on the calling thread.
+// The same, as a PNG; empty if it fails. Needs COM on the calling thread.
 std::vector<BYTE> captureScreenPng(const RECT& r);
 
 }  // namespace Vista

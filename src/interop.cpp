@@ -5,7 +5,6 @@
 #include <shlwapi.h>
 #include <string>
 #include <wrl.h>
-#include <algorithm>
 #include <cmath>
 #include <dispex.h>
 #include <optional>
@@ -280,6 +279,11 @@ static std::optional<int> numberOf(const rapidjson::Value &object, const char *n
   return static_cast<int>(std::lround(object[name].GetDouble()));
 }
 
+// The same, not rounded: CSS px times a display scale fall between device pixels otherwise
+static double realOf(const rapidjson::Value &object, const char *name) {
+  return object.IsObject() && object.HasMember(name) && object[name].IsNumber() ? object[name].GetDouble() : 0.0;
+}
+
 // {x, y, width, height, maximized} as the page sends it back, or nothing if any of it is missing
 static std::optional<Placement> placementOf(const rapidjson::Value &object) {
   auto x = numberOf(object, "x"), y = numberOf(object, "y");
@@ -364,22 +368,8 @@ void WebView::onJsonWebMessage(const wchar_t *txt) const {
       }
       open(width, height, std::move(state), std::move(url), placement);
     } else if (type == "takeDragImage") {
-      const auto real = [&payload](const char *name) {
-        return payload.HasMember(name) && payload[name].IsNumber() ? payload[name].GetDouble() : 0.0;
-      };
-      std::vector<DragShape> shapes;
-      if (payload.HasMember("shapes") && payload["shapes"].IsArray()) {
-        for (const auto &shape : payload["shapes"].GetArray()) {
-          if (!shape.IsObject()) continue;
-          const auto of = [&shape](const char *name) {
-            return shape.HasMember(name) && shape[name].IsNumber() ? shape[name].GetDouble() : 0.0;
-          };
-          shapes.push_back({of("x"), of("y"), of("width"), of("height"), of("radius")});
-        }
-      }
-      takeDragImage(number("x").value_or(0), number("y").value_or(0), number("width").value_or(0), number("height").value_or(0),
-                    payload.HasMember("scale") && payload["scale"].IsNumber() ? payload["scale"].GetDouble() : 1.0,
-                    real("atX"), real("atY"), shapes);
+      const auto real = [&payload](const char *name) { return realOf(payload, name); };
+      takeDragImage(real("x"), real("y"), real("width"), real("height"), real("atX"), real("atY"), real("radius"));
       // taken: the page may move what it showed there
       view->PostWebMessageAsJson(L"{\"type\":\"dragImageTaken\"}");
     } else if (type == "showDragImage") {

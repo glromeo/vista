@@ -326,7 +326,7 @@ LRESULT CALLBACK WebView::onDragImageMouse(int code, WPARAM wParam, LPARAM lPara
     if (wParam == WM_MOUSEMOVE) {
       self->followDragImage(mouse->pt);
     } else if (wParam == WM_LBUTTONUP) {
-      // the drag is over: hidden now, the hook removed by the timer, outside it
+      // the drag is over: hidden now - unless OLE is to drop on it - the hook removed by the timer
       self->dragImageReleased = true;
       if (!self->dragImageTarget) ShowWindow(self->dragImageWindow, SW_HIDE);
     }
@@ -336,11 +336,9 @@ LRESULT CALLBACK WebView::onDragImageMouse(int code, WPARAM wParam, LPARAM lPara
 
 void WebView::followDragImage(POINT cursor) const {
   if (dragImageReleased) return;
-  // over this window the page draws the tab itself. WindowFromPoint passes through the drag image's
-  // own window while it is layered and transparent; the view's windows are this one's children
   HWND under = rootUnder(cursor, dragImageWindow);
+  // the picture shows off this window, and where the window would cut the page's tab, the same size
   bool away = under != hWnd;
-  // or where the window would cut what the page draws: the picture, the same size, takes over there
   if (RECT client{}; !away && dragImage && GetClientRect(hWnd, &client)) {
     MapWindowPoints(hWnd, nullptr, reinterpret_cast<POINT*>(&client), 2);
     const LONG left = cursor.x - dragImageAt.x, top = cursor.y - dragImageAt.y;
@@ -349,30 +347,24 @@ void WebView::followDragImage(POINT cursor) const {
     away = !IntersectRect(&within, &picture, &client) || !EqualRect(&within, &picture);
   }
   if (away != dragImageAway) {
-    // the page hides its own, and takes the picture the first time
     dragImageAway = away;
     view->PostWebMessageAsJson(away ? L"{\"type\":\"dragImageAway\",\"payload\":{\"away\":true}}"
                                     : L"{\"type\":\"dragImageAway\",\"payload\":{\"away\":false}}");
   }
   if (!dragImageWindow) return;
-  // over no window of this app - the desktop, another application - the drop is the picture's
-  bool target = away && dragImage && under;
-  if (target) {
-    for (const WebView* window : windows()) {
-      if (window->hWnd == under) {
-        target = false;
-        break;
-      }
-    }
-  }
-  if (target != dragImageTarget) {
-    dragImageTarget = target;
-    const LONG_PTR ex = GetWindowLongPtrW(dragImageWindow, GWL_EXSTYLE);
-    SetWindowLongPtrW(dragImageWindow, GWL_EXSTYLE, target ? ex & ~WS_EX_TRANSPARENT : ex | WS_EX_TRANSPARENT);
-  }
   const bool shown = away && dragImage;
+  // the drop is the picture's over no window of this app
+  const auto windows = WebView::windows();
+  targetDragImage(shown && under && std::ranges::none_of(windows, [under](const WebView* w) { return w->hWnd == under; }));
   SetWindowPos(dragImageWindow, HWND_TOPMOST, cursor.x - dragImageAt.x, cursor.y - dragImageAt.y, 0, 0,
                SWP_NOSIZE | SWP_NOACTIVATE | (shown ? SWP_SHOWWINDOW : SWP_HIDEWINDOW));
+}
+
+void WebView::targetDragImage(bool target) const {
+  if (target == dragImageTarget || !dragImageWindow) return;
+  dragImageTarget = target;
+  const LONG_PTR ex = GetWindowLongPtrW(dragImageWindow, GWL_EXSTYLE);
+  SetWindowLongPtrW(dragImageWindow, GWL_EXSTYLE, target ? ex & ~WS_EX_TRANSPARENT : ex | WS_EX_TRANSPARENT);
 }
 
 void WebView::checkDragImage() const {
@@ -385,36 +377,24 @@ void WebView::checkDragImage() const {
   }
 }
 
-void WebView::takeDragImage(int x, int y, int width, int height, double scale, double atX, double atY,
-                            const std::vector<DragShape>& shapes) const {
+void WebView::takeDragImage(double x, double y, double width, double height, double atX, double atY,
+                            double radius) const {
   dragImage = {};
-  dragImageShape.clear();
-  dragImageRadius.clear();
   HWND h = hWnd;
-  if (!h || width <= 0 || height <= 0 || !(scale > 0 && scale <= 1)) return;
+  if (!h || width <= 0 || height <= 0) return;
   const double k = GetDpiForWindow(h) / 96.0;
   RECT client{};
   GetClientRect(h, &client);
   RECT r{std::lround(x * k), std::lround(y * k), std::lround((x + width) * k), std::lround((y + height) * k)};
   if (!IntersectRect(&r, &r, &client)) return;
-  // the pointer on the part of the rect within the window
-  dragImageAt = {std::lround(((x + atX) * k - r.left) * scale), std::lround(((y + atY) * k - r.top) * scale)};
-  // on the picture: from the clipped rect's corner
-  const auto px = [&](double css, double from) { return std::lround(((css * k) - from) * scale); };
-  for (const auto& shape : shapes) {
-    if (shape.width <= 0 || shape.height <= 0) continue;
-    dragImageShape.push_back({px(x + shape.x, r.left), px(y + shape.y, r.top), px(x + shape.x + shape.width, r.left),
-                              px(y + shape.y + shape.height, r.top)});
-    dragImageRadius.push_back(std::lround(shape.radius * k * scale));
-  }
+  // the cursor on the part of the rect within the window
+  dragImageAt = {std::lround((x + atX) * k) - r.left, std::lround((y + atY) * k) - r.top};
+  dragImageRadius = std::lround(radius * k);
   MapWindowPoints(h, nullptr, reinterpret_cast<POINT*>(&r), 2);
-  dragImage = Vista::captureScreen(r, std::max(1L, std::lround((r.right - r.left) * scale)),
-                                   std::max(1L, std::lround((r.bottom - r.top) * scale)));
-  // taken during a drag: shown at once, if the cursor is away
-  if (dragImageTracking) applyDragImage();
+  dragImage = Vista::captureScreen(r);
+  if (dragImageDragging) applyDragImage();
 }
 
-// The picture in the window, cut to what the page drew
 void WebView::applyDragImage() const {
   if (!dragImageWindow || !dragImage) return;
   POINT cursor{};
@@ -430,25 +410,14 @@ void WebView::applyDragImage() const {
   SelectObject(mem, old);
   DeleteDC(mem);
   ReleaseDC(nullptr, screen);
-  // the system owns the region once set
-  HRGN shape = nullptr;
-  for (size_t i = 0; i < dragImageShape.size(); i++) {
-    const RECT& s = dragImageShape[i];
-    const int d = 2 * dragImageRadius[i];
-    HRGN part = CreateRoundRectRgn(s.left, s.top, s.right + 1, s.bottom + 1, d, d);
-    if (!shape) {
-      shape = part;
-    } else {
-      CombineRgn(shape, shape, part, RGN_OR);
-      DeleteObject(part);
-    }
-  }
-  SetWindowRgn(dragImageWindow, shape, FALSE);
+  // cut to the tab's rounded corners; the system owns the region once set
+  const int d = 2 * dragImageRadius;
+  SetWindowRgn(dragImageWindow, CreateRoundRectRgn(0, 0, size.cx + 1, size.cy + 1, d, d), FALSE);
   followDragImage(cursor);
 }
 
 void WebView::showDragImage() const {
-  // a drag starts: no picture yet, until the page takes one - the first time the cursor is away
+  // no picture until the page takes one
   dragImage = {};
   if (!dragImageWindow) {
     static std::once_flag registered;
@@ -464,11 +433,10 @@ void WebView::showDragImage() const {
     // a drop target needs OLE on the thread; COM's apartment is already this one's
     OleInitialize(nullptr);
     if (dragImageWindow) RegisterDragDrop(dragImageWindow, Make<DragImageTarget>().Get());
-    dragImageTarget = false;
   }
+  dragImageDragging = true;
   dragImageReleased = false;
   dragImageAway = false;
-  dragImageTracking = true;
   if (!dragImageHook) {
     dragImageOwner = this;
     dragImageHook = SetWindowsHookExW(WH_MOUSE_LL, onDragImageMouse, gInstance, 0);
@@ -479,18 +447,13 @@ void WebView::showDragImage() const {
 
 void WebView::hideDragImage() const {
   KillTimer(hWnd, DRAG_IMAGE_TIMER);
-  dragImageTracking = false;
+  dragImageDragging = false;
   if (dragImageHook) {
     UnhookWindowsHookEx(dragImageHook);
     dragImageHook = nullptr;
     if (dragImageOwner == this) dragImageOwner = nullptr;
   }
-  if (dragImageWindow) {
-    ShowWindow(dragImageWindow, SW_HIDE);
-    if (dragImageTarget) {
-      dragImageTarget = false;
-      SetWindowLongPtrW(dragImageWindow, GWL_EXSTYLE, GetWindowLongPtrW(dragImageWindow, GWL_EXSTYLE) | WS_EX_TRANSPARENT);
-    }
-  }
+  if (dragImageWindow) ShowWindow(dragImageWindow, SW_HIDE);
+  targetDragImage(false);
   dragImage = {};
 }

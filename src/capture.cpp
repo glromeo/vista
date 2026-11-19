@@ -21,10 +21,10 @@ ScreenBitmap::~ScreenBitmap() {
   if (bitmap) DeleteObject(bitmap);
 }
 
-ScreenBitmap captureScreen(const RECT& r, int width, int height) {
-  const int w = r.right - r.left, h = r.bottom - r.top;
+ScreenBitmap captureScreen(const RECT& r) {
+  const int width = r.right - r.left, height = r.bottom - r.top;
   ScreenBitmap shot;
-  if (w <= 0 || h <= 0 || width <= 0 || height <= 0) return shot;
+  if (width <= 0 || height <= 0) return shot;
 
   HDC screen = GetDC(nullptr);
   HDC mem = CreateCompatibleDC(screen);
@@ -40,13 +40,8 @@ ScreenBitmap captureScreen(const RECT& r, int width, int height) {
     shot.width = width;
     shot.height = height;
     HGDIOBJ old = SelectObject(mem, shot.bitmap);
-    if (width == w && height == h) {
-      BitBlt(mem, 0, 0, w, h, screen, r.left, r.top, SRCCOPY | CAPTUREBLT);
-    } else {
-      SetStretchBltMode(mem, HALFTONE);
-      SetBrushOrgEx(mem, 0, 0, nullptr);
-      StretchBlt(mem, 0, 0, width, height, screen, r.left, r.top, w, h, SRCCOPY | CAPTUREBLT);
-    }
+    // layered windows too
+    BitBlt(mem, 0, 0, width, height, screen, r.left, r.top, SRCCOPY | CAPTUREBLT);
     SelectObject(mem, old);
   }
   DeleteDC(mem);
@@ -55,7 +50,7 @@ ScreenBitmap captureScreen(const RECT& r, int width, int height) {
 }
 
 std::vector<BYTE> captureScreenPng(const RECT& r) {
-  const auto shot = captureScreen(r, r.right - r.left, r.bottom - r.top);
+  const auto shot = captureScreen(r);
   if (!shot) return {};
   const int w = shot.width, h = shot.height;
   std::vector<BYTE> png;

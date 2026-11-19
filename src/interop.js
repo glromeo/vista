@@ -34,23 +34,22 @@ function interop(opts) {
         getProcessInfos() {
             return new Promise(resolve => metrics.getProcessInfos(json => resolve(JSON.parse(json))));
         },
-        // a dragged tab past the window. showDragImage(away) as the drag starts: `away(true)` as the
-        // cursor leaves the window, `away(false)` as it comes back. takeDragImage() then - the first time
-        // it is away - takes what is on the screen in `rect` - a DOMRect or {x, y, width, height} in CSS
-        // px of the viewport - `scale` times its size, the pointer at `atX`, `atY` in it, cut to `shapes`
-        // ([{x, y, width, height, radius}] in CSS px of the rect; none for all of it), resolving once
-        // taken: what is there may move then. It shows solid, following the cursor while it is off this
-        // window, until hideDragImage() or the button's release
-        takeDragImage(rect, scale = 1, atX = 0, atY = 0, shapes = []) {
-            const {x = 0, y = 0, width = 0, height = 0} = rect ?? {};
-            return new Promise(resolve => {
-                taking.push(resolve);
-                webview.postMessage({type: "takeDragImage", payload: {x, y, width, height, scale, atX, atY, shapes}});
-            });
-        },
+        // a dragged tab where the page can't draw it. showDragImage(away) as the drag starts: `away(true)`
+        // as the picture takes over from the page's tab - the cursor off the window, or the picture past
+        // its edge - `away(false)` as the page's does again. takeDragImage(rect, atX, atY, radius) takes
+        // the picture: what is on the screen in `rect` - a DOMRect or {x, y, width, height} in CSS px of
+        // the viewport - the cursor at `atX`, `atY` on it, its corners rounded by `radius`; it resolves
+        // once taken, when what is there may move. hideDragImage() as the drag ends
         showDragImage(away) {
             awayListener = typeof away === "function" ? away : null;
             webview.postMessage({type: "showDragImage"});
+        },
+        takeDragImage(rect, atX = 0, atY = 0, radius = 0) {
+            const {x = 0, y = 0, width = 0, height = 0} = rect ?? {};
+            return new Promise(resolve => {
+                taking.push(resolve);
+                webview.postMessage({type: "takeDragImage", payload: {x, y, width, height, atX, atY, radius}});
+            });
         },
         hideDragImage() {
             awayListener = null;
