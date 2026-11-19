@@ -222,6 +222,29 @@ if [[ -n $W3 ]]; then
   report "...and its window, left empty, closes" "$(others | grep -qx "$W3" || echo 1)" "$("${V[@]}" windows)" "no window $W3"
 fi
 
+# across the other window, then out past it - most likely onto another application, which takes no
+# tab: one that takes text would have taken the title, and the tab would not have torn off. On a
+# failure, what the drag ended with: where, its drop effect, and the source window's left and width
+before=$(others)
+p=$(on $W2 eval '[screenX + outerWidth + 40, screenY + outerHeight / 2].map(Math.round).join(",")' | tr -d '"')
+o=$(on 1 eval '[screenX, screenY].join(",")' | tr -d '"')
+on 1 eval 'window.__end = null; document.addEventListener("dragend", e => window.__end = [e.screenX, e.screenY, e.dataTransfer.dropEffect, screenX, outerWidth].join(" "), {capture: true, once: true})' >/dev/null
+drag 1 "$(xy 1 "$(tab chart)")" "$(( ${p%,*} - ${o%,*} )),$(( ${p#*,} - ${o#*,} ))"
+W4=
+for i in $(seq 30); do
+  W4=$(comm -13 <(sort <<<"$before") <(others | sort) | head -1)
+  [[ -n $W4 ]] && break
+  sleep 0.1
+done
+report "a tab dragged across another window and dropped past it opens a window of its own" "$([[ -n $W4 ]] && echo 1)" \
+  "$("${V[@]}" windows; on 1 eval 'window.__end')" "a window besides 1 and $W2"
+if [[ -n $W4 ]]; then
+  shape "...holding just that panel" "$W4" "[*chart]"
+  drag "$W4" "$(xy "$W4" "$(tab chart)")" "$(xy_from "$W4" 1 "$(body files)")"
+  shape "...which docks back" 1 "row([files,readme,*chart] col([main,*web$A_PORT] [*process]))"
+  for i in $(seq 30); do others | grep -qx "$W4" || break; sleep 0.1; done
+fi
+
 # --- closing
 on 1 click "$(tab process) .close" >/dev/null
 shape "a stack's last tab closed takes its stack along" 1 "row([files,readme,*chart] [main,*web$A_PORT])"
