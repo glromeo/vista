@@ -102,6 +102,14 @@ has it, and clears that on the popup window's `blur`.
 
 ## Measured (WebView2 runtime 157, in the stories app)
 
+- GPU memory, with this design: 300 cycles each showing a menu, its submenu and that one's submenu - 900
+  popup shows - and closing them left the GPU process flat: 54.1 MB dedicated before and 53.6 MB after,
+  private bytes 105.9 MB to 107.6 MB, with one renderer throughout.
+- From a dock panel (a native view, a WebView of its own), in the vista dock example:
+  - the dropdown's list opens past the dock window's edge, and a real click picks an option
+  - the panel dragged into the other window carries its popup window along, now owned by that
+    window; the list opens under the control there and a click picks an option
+  - the panel's keyboard drives the list
 - In the standalone spike (a windowed WebView, before visual hosting):
   - a popup was ready about 9 ms after `window.open`, with no new renderer process
   - GPU memory stayed flat over 100 hide/show cycles. Unbounded elements leaked 6–11 MB per show
