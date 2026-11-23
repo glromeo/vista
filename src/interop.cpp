@@ -207,9 +207,11 @@ static std::wstring toJson(const std::wstring &value) {
   return L'\"' + result + L'\"';
 }
 
-static std::wstring toJson(const Options &opts) {
+static std::wstring toJson(const Options &opts, int id) {
   std::wstring json = L"{\n";
   json += L"  \"webRoot\": " + toJson(normalizePath(opts.webRoot)) + L",\n";
+  if (!opts.panel.empty()) json += L"  \"panel\": " + toJson(opts.panel) + L",\n";
+  json += L"  \"id\": " + std::to_wstring(id) + L",\n";
   // already JSON: what rapidjson wrote out of an "open" message, or null
   json += L"  \"state\": " + opts.state + L"\n";
   json += L"}";
@@ -217,8 +219,18 @@ static std::wstring toJson(const Options &opts) {
 }
 
 void WebView::setupWebInterop(wil::com_ptr<ICoreWebView2_3> ext) const {
-  std::wstring iife = L"(" + std::wstring(Vista::INTEROP_SCRIPT) + L")(" + toJson(opts) + L");";
-  view->AddScriptToExecuteOnDocumentCreated(iife.c_str(), nullptr);
+  std::wstring iife = L"(" + std::wstring(Vista::INTEROP_SCRIPT) + L")(" + toJson(opts, id) + L");";
+  view->AddScriptToExecuteOnDocumentCreated(
+      iife.c_str(), Callback<ICoreWebView2AddScriptToExecuteOnDocumentCreatedCompletedHandler>(
+                        [this](HRESULT result, LPCWSTR) -> HRESULT {
+                          if (FAILED(result)) logger.error("chrome.vista's script not added: {:#x}", static_cast<unsigned>(result));
+                          interopReady = true;
+                          if (pendingUrl) {
+                            view->Navigate(pendingUrl->c_str());
+                            pendingUrl.reset();
+                          }
+                          return S_OK;
+                        }).Get());
 
   auto view20 = view.try_query<ICoreWebView2_20>();
   if (!view20) { logger.error(L"ICoreWebView2_20 not available for frame ID support"); }
@@ -235,6 +247,11 @@ void WebView::setupWebInterop(wil::com_ptr<ICoreWebView2_3> ext) const {
       Callback<ICoreWebView2NavigationStartingEventHandler>(
           [this](ICoreWebView2 *, ICoreWebView2NavigationStartingEventArgs *) -> HRESULT {
             asksBeforeClose = false;
+            dockable = false;
+            // the page that opened them is going
+            destroyPopups();
+            // reloaded, the page shows its panels again: they wait meanwhile
+            if (!isPanel()) releasePanels(false);
             return S_OK;
           }).Get(),
       &token);
@@ -257,6 +274,7 @@ void WebView::setupWebInterop(wil::com_ptr<ICoreWebView2_3> ext) const {
             return S_OK;
           }).Get(),
       &token);
+  setupPopups();
   view->add_WebMessageReceived(
       Callback<ICoreWebView2WebMessageReceivedEventHandler>(
           [this](ICoreWebView2 *webview, ICoreWebView2WebMessageReceivedEventArgs *args) -> HRESULT {
@@ -322,6 +340,7 @@ void WebView::onJsonWebMessage(const wchar_t *txt) const {
       if (dragInfo && x && y) dragMove(*x, *y);
     } else if (type == "dragend") {
       if (dragInfo) {
+        trackWindowDrag(true);
         dragInfo.reset();
         // reported here: moving the window with SetWindowPos ends no size-move loop
         postPlacement();
@@ -376,6 +395,51 @@ void WebView::onJsonWebMessage(const wchar_t *txt) const {
       showDragImage();
     } else if (type == "hideDragImage") {
       hideDragImage();
+    } else if (type == "popupPlace" && payload.HasMember("name") && payload["name"].IsString()) {
+      const std::wstring name = toWide(payload["name"].GetString());
+      if (payload.HasMember("width") && payload["width"].IsNumber()) {
+        const double bleed = payload.HasMember("bleed") && payload["bleed"].IsNumber() ? std::max(0.0, payload["bleed"].GetDouble()) : 0.0;
+        placePopup(name, std::array{realOf(payload, "x"), realOf(payload, "y"), realOf(payload, "width"), realOf(payload, "height"), bleed});
+      } else {
+        placePopup(name, std::nullopt);
+      }
+    } else if (type == "popupFocus") {
+      if (payload.HasMember("name") && payload["name"].IsString()) {
+        focusPopup(toWide(payload["name"].GetString()));
+      } else {
+        focusPopup(std::nullopt);
+      }
+    } else if (type == "dockable") {
+      dockable = payload.HasMember("dockable") && payload["dockable"].IsBool() && payload["dockable"].GetBool();
+    } else if (type.starts_with("panel")) {
+      const auto string = [&payload](const char *name) {
+        return payload.HasMember(name) && payload[name].IsString() ? toWide(payload[name].GetString()) : std::wstring();
+      };
+      if (type == "panelMount") {
+        mountPanel(string("id"), string("url"));
+      } else if (type == "panelRelease") {
+        releasePanel(string("id"));
+      } else if (type == "panelDestroy") {
+        destroyPanel(string("id"));
+      } else if (type == "panelPlace" && payload.HasMember("places") && payload["places"].IsArray()) {
+        std::vector<PanelPlace> places;
+        for (const auto &p : payload["places"].GetArray()) {
+          if (!p.IsObject() || !p.HasMember("id") || !p["id"].IsString()) continue;
+          places.push_back({toWide(p["id"].GetString()), realOf(p, "x"), realOf(p, "y"), realOf(p, "width"),
+                            realOf(p, "height"), p.HasMember("visible") && p["visible"].IsBool() && p["visible"].GetBool()});
+        }
+        placePanels(places);
+      } else if (type == "panelOcclude" && payload.HasMember("rects") && payload["rects"].IsArray()) {
+        const double k = GetDpiForWindow(hWnd) / 96.0;
+        std::vector<RECT> rects;
+        for (const auto &r : payload["rects"].GetArray()) {
+          const double x = realOf(r, "x"), y = realOf(r, "y"), w = realOf(r, "width"), h = realOf(r, "height");
+          if (w > 0 && h > 0) {
+            rects.push_back({std::lround(x * k), std::lround(y * k), std::lround((x + w) * k), std::lround((y + h) * k)});
+          }
+        }
+        occludePanels(rects);
+      }
     }
   }
 }

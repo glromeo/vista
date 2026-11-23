@@ -1,5 +1,8 @@
 # Unbounded elements: heavyweight surfaces in WebView2
 
+> **Superseded.** Popups are now drawn in popup windows (`popup-windows.md`); nothing in vista or
+> wizkit uses unbounded elements, and the test apps no longer set the feature flag. Kept for the record.
+
 Spike of 2026-10-30. Runtime: WebView2 / Edge **156** (`Chrome/156.0.0.0 … Edg/156.0.0.0`), Windows 11
 Pro 10.0.26300, windowed hosting (`CreateCoreWebView2Controller`). Adopted for vista's popups (menus,
 dropdowns, tooltips) on the understanding that the feature is experimental and may change or go away

@@ -1507,6 +1507,11 @@ struct REPL::W {
         const double k = GetDpiForWindow(h) / 96.0;
         size = std::format("{}x{}{}", std::lround(r.right / k), std::lround(r.bottom / k), IsWindowVisible(h) ? "" : " hidden");
       }
+      // a panel: in which window, or waiting for one
+      if (w->isPanel()) {
+        const WebView* host = w->panelHostNow();
+        size += host ? std::format(" panel in {}", host->id) : std::string(" panel waiting");
+      }
       out += std::format("{} {}  {}  {}  {}\n", w->id == current ? '*' : ' ', w->id, quote(title), url, size);
     }
     return out.empty() ? "no window is open" : out;

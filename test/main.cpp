@@ -25,10 +25,6 @@ int wmain(int argc, wchar_t** argv)
         else args.push_back(a);
     }
 
-    // Unbounded elements (el.showUnboundedElement()): elements drawn in a popup surface of their own,
-    // past the window's bounds. The --enable-blink-features switches don't expose the API; this does
-    WebView::setBrowserArguments(L"--enable-features=UnsafeUnboundedElementOnTheOpenWeb");
-
     // The wizkit vista-dock example's release build (`npm run build` in wizkit/packages/desktop/vista).
     // The page restores the workspace it saved, opening its other windows from JS; on a first run it
     // opens a second window of its own. For distribution, apps will set their own webRoot

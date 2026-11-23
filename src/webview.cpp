@@ -41,6 +41,8 @@ static std::atomic<bool> quitting{false};
 // See setBrowserArguments(); read by every window's UI thread, so set before the first one
 static std::wstring browserArguments;
 static std::atomic<int> nextId{1};
+// panels count apart, so the windows keep their numbers whatever panels open meanwhile
+static std::atomic<int> nextPanelId{101};
 
 void WebView::setBrowserArguments(std::wstring args) {
   browserArguments = std::move(args);
@@ -56,7 +58,7 @@ void WebView::adopt(std::unique_ptr<WebView> window) {
   owned.push_back(std::move(window));
 }
 
-WebView::WebView(Options opts) : id(nextId++), opts(std::move(opts)), env(nullptr), ctrl(nullptr), view(nullptr) {
+WebView::WebView(Options opts) : id(opts.panel.empty() ? nextId++ : nextPanelId++), opts(std::move(opts)), env(nullptr), ctrl(nullptr), view(nullptr) {
   initProcessContext();
   if (!this->opts.repl.empty()) REPL::start(this->opts.repl);
   devtools = REPL::attachable();
@@ -98,7 +100,7 @@ WebView::WebView(Options opts) : id(nextId++), opts(std::move(opts)), env(nullpt
               }
               int nWidth = this->opts.width;
               int nHeight = this->opts.height;
-              HWND hwnd = createWindow(nWidth, nHeight);
+              HWND hwnd = isPanel() ? createPanelWindow(nWidth, nHeight) : createWindow(nWidth, nHeight);
               if (!hwnd) {
                 logger.error("CreateWindow failed");
                 closed = true;
@@ -112,8 +114,8 @@ WebView::WebView(Options opts) : id(nextId++), opts(std::move(opts)), env(nullpt
                 return S_OK;
               }
               logger.info("Window created: {}x{}", nWidth, nHeight);
-              // hidden until its page has loaded or placed it - see show()
-              SetTimer(hwnd, SHOW_TIMER, SHOW_TIMEOUT_MS, nullptr);
+              // hidden until its page has loaded or placed it - see show(); a panel, until a window places it
+              if (!isPanel()) SetTimer(hwnd, SHOW_TIMER, SHOW_TIMEOUT_MS, nullptr);
               (env = environment)->CreateCoreWebView2Controller(
                   hwnd,
                   Callback<ICoreWebView2CreateCoreWebView2ControllerCompletedHandler>(
@@ -263,7 +265,8 @@ void WebView::navigateTo(const std::wstring& url) {
     return navigateTo(url + L"index.html");
   }
   postTask([this, url] {
-    view->Navigate(url.c_str());
+    if (interopReady) view->Navigate(url.c_str());
+    else pendingUrl = url;
   });
 }
 
@@ -312,6 +315,7 @@ bool WebView::applyPlacement(const Placement &placement) const {
 }
 
 void WebView::show() const {
+  if (isPanel()) return;
   KillTimer(hWnd, SHOW_TIMER);
   if (shown) return;
   if (!opts.placement || !applyPlacement(*opts.placement)) {
@@ -342,14 +346,47 @@ void WebView::onReady() const {
   if (ext) {
     setupWebResources(ext);
     setupWebInterop(ext);
+  } else {
+    interopReady = true;
   }
   if (devtools) REPL::attach(this);
+
+  if (isPanel()) {
+    // the window showing it marks its tab active when the panel takes the focus, and may show its title
+    EventRegistrationToken token;
+    auto* self = const_cast<WebView*>(this);
+    const auto notify = [self](const std::wstring& type, const std::wstring& extra) {
+      std::wstring json = L"{\"type\":\"" + type + L"\",\"payload\":{\"id\":\"" + self->opts.panel + L"\"" + extra + L"}}";
+      if (WebView* host = self->panelHostNow()) host->postJson(std::move(json));
+    };
+    ctrl->add_GotFocus(Callback<ICoreWebView2FocusChangedEventHandler>([notify](ICoreWebView2Controller*, IUnknown*) -> HRESULT {
+      notify(L"panelFocus", L"");
+      return S_OK;
+    }).Get(), &token);
+    view->add_DocumentTitleChanged(Callback<ICoreWebView2DocumentTitleChangedEventHandler>([notify](ICoreWebView2* sender, IUnknown*) -> HRESULT {
+      wil::unique_cotaskmem_string title;
+      sender->get_DocumentTitle(&title);
+      std::wstring escaped;
+      for (const wchar_t* c = title.get(); c && *c; c++) {
+        if (*c == L'"' || *c == L'\\') escaped += L'\\';
+        if (*c >= 0x20) escaped += *c;
+      }
+      notify(L"panelTitle", L",\"title\":\"" + escaped + L"\"");
+      return S_OK;
+    }).Get(), &token);
+  } else {
+    // the page's own view under its panels: kept from drawing over them
+    for (HWND child = GetWindow(hWnd, GW_CHILD); child; child = GetWindow(child, GW_HWNDNEXT)) {
+      SetWindowLongPtrW(child, GWL_STYLE, GetWindowLongPtrW(child, GWL_STYLE) | WS_CLIPSIBLINGS);
+    }
+  }
 
   onResize();
   SIGNAL_TASKS();
 }
 
 void WebView::onClose() {
+  destroyPopups();
   if (ctrl) {
     ctrl->Close();
     ctrl.reset();

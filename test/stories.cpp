@@ -10,9 +10,6 @@ int wmain(int argc, wchar_t** argv)
 {
     logger.setLevel(LogLevel::DEBUG);
 
-    // see docs/unbounded-elements.md
-    WebView::setBrowserArguments(L"--enable-features=UnsafeUnboundedElementOnTheOpenWeb");
-
     std::wstring repl, url = L"http://localhost:3000/stories.html";
     for (int i = 1; i < argc; i++) {
         std::wstring a = argv[i];

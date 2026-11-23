@@ -55,7 +55,7 @@ HWND WebView::createWindow(int nWidth, int nHeight) {
     WS_EX_OVERLAPPEDWINDOW,
     cnVistaWindow,
     L"Vista Window",
-    WS_OVERLAPPED | WS_MAXIMIZEBOX | WS_THICKFRAME & ~WS_CAPTION,
+    WS_OVERLAPPED | WS_MAXIMIZEBOX | WS_THICKFRAME & ~WS_CAPTION | WS_CLIPCHILDREN,
     opts.x, opts.y, nWidth, nHeight,
     nullptr,
     nullptr,
@@ -139,6 +139,12 @@ LRESULT CALLBACK WebView::WndProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lPa
       if (self->ctrl) {
         self->ctrl->NotifyParentWindowPositionChanged();
       }
+      // its panels too: their popups and IME windows are placed by where the window is
+      for (WebView* panel : self->panels()) {
+        panel->post([panel] {
+          if (panel->ctrl) panel->ctrl->NotifyParentWindowPositionChanged();
+        });
+      }
       return 0;
     case WM_EXITSIZEMOVE:
       // A move or resize by the user ended: the page saves where the window is
@@ -178,7 +184,15 @@ LRESULT CALLBACK WebView::WndProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lPa
       // Posts quit message to exit message loop
       // Calls onClose() to clean up WebView2 resources
       logger.debug("Window destroyed");
+      // its panels outlive it, waiting for another window to take them - the main window, say, to
+      // which a closing window hands its panels - unless no window is left to
+      self->releasePanels(true);
       self->closed = true;
+      if (std::ranges::none_of(WebView::windows(), [](const WebView* w) { return !w->isPanelWindow() && !w->isClosed(); })) {
+        for (auto* w : WebView::windows()) {
+          if (HWND h = w->hostHwnd(); w->isPanelWindow() && h) PostMessageW(h, WM_CLOSE, 0, 0);
+        }
+      }
       self->hideDragImage();
       if (self->dragImageWindow) {
         RevokeDragDrop(self->dragImageWindow);
@@ -275,6 +289,7 @@ void WebView::dragMove(int dragX, int dragY) const {
     0, 0,
     SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE
   );
+  trackWindowDrag(false);
 }
 
 // What takes a dragged tab dropped on the drag image's window, over another application's window: a
@@ -337,6 +352,8 @@ LRESULT CALLBACK WebView::onDragImageMouse(int code, WPARAM wParam, LPARAM lPara
 void WebView::followDragImage(POINT cursor) const {
   if (dragImageReleased) return;
   HWND under = rootUnder(cursor, dragImageWindow);
+  // the window under the tab holds its panels, so its page's drop overlays show
+  trackTabDrag(under, false);
   // the picture shows off this window, and where the window would cut the page's tab, the same size
   bool away = under != hWnd;
   if (RECT client{}; !away && dragImage && GetClientRect(hWnd, &client)) {
@@ -447,6 +464,7 @@ void WebView::showDragImage() const {
 
 void WebView::hideDragImage() const {
   KillTimer(hWnd, DRAG_IMAGE_TIMER);
+  trackTabDrag(nullptr, true);
   dragImageDragging = false;
   if (dragImageHook) {
     UnhookWindowsHookEx(dragImageHook);

@@ -24,6 +24,8 @@ add_library(vista
         "${SRC_DIR}/interop.cpp"
         "${SRC_DIR}/repl.cpp"
         "${SRC_DIR}/capture.cpp"
+        "${SRC_DIR}/panel.cpp"
+        "${SRC_DIR}/popup.cpp"
 )
 
 target_include_directories(vista
@@ -60,6 +62,7 @@ target_link_libraries(vista
         user32
         comctl32
         dwmapi
+        dcomp
         shlwapi
         crypt32
         windowscodecs

@@ -4,16 +4,47 @@ function interop(opts) {
     // for metrics there rejects, uncaught). Same-origin frames can reach window.top.chrome.vista
     if (window !== window.top) return;
     const {webview} = window.chrome;
+    // Popups drawn past the window, in this page's own DOM: window.open("about:blank", popups.prefix + name,
+    // "popup") gives a frameless, transparent window that never takes the activation, whose document is this
+    // page's to fill - same origin, same process - hidden until placed. place(name, {x, y, width, height}) shows
+    // it there, in CSS px of the viewport, past the window's edges if need be; place(name, null) hides it.
+    // popup.close() lets it go; reloading the page lets them all go
+    const popups = {
+        prefix: "vista-popup:",
+        place(name, rect) {
+            const payload = {name};
+            if (rect) Object.assign(payload, {x: rect.x, y: rect.y, width: rect.width, height: rect.height, bleed: rect.bleed ?? 0});
+            webview.postMessage({type: "popupPlace", payload});
+        },
+        // the keyboard to that popup - a field in it clicked - or, with null, back to this page
+        focus(name) {
+            webview.postMessage({type: "popupFocus", payload: {name: name ?? null}});
+        }
+    };
+    // a panel's page - shown in a dock panel of a window, not in a window of its own - has only its id:
+    // the window it is in moves it, and follows its title and focus
+    if (opts.panel) {
+        window.chrome.vista = {webRoot: opts.webRoot, panel: opts.panel, id: opts.id, popups};
+        return;
+    }
     const {metrics} = webview.hostObjects;
     const placementListeners = new Set();
     let closeHandler = null;
     // takeDragImage() calls waiting for the screen to be taken, in order, and showDragImage()'s listener
     const taking = [];
     let awayListener = null;
+    // what the window says about its panels, and about another window dragged over it
+    const listeners = {panelSnapshot: new Set(), panelFocus: new Set(), panelTitle: new Set(), windowDrag: new Set(), windowDrop: new Set()};
+    const listen = (type, listener) => {
+        listeners[type].add(listener);
+        return () => listeners[type].delete(listener);
+    };
 
     // what the window sends the page: where it is, and that it is asked to close
     webview.addEventListener("message", ({data}) => {
-        if (data?.type === "placement") {
+        if (data?.type in listeners) {
+            listeners[data.type].forEach(listener => listener(data.payload ?? null));
+        } else if (data?.type === "placement") {
             vista.placement = data.payload;
             placementListeners.forEach(listener => listener(data.payload));
         } else if (data?.type === "closing") {
@@ -27,6 +58,50 @@ function interop(opts) {
 
     const vista = window.chrome.vista = {
         webRoot: opts.webRoot,
+        // this window's number, as the windows' messages about each other name it
+        id: opts.id,
+        // pages shown in this window's dock panels, each a view of its own laid over the place the page
+        // keeps for it - and moved, live, to the window that mounts it next
+        views: {
+            // shows the panel `id` here: the one already open - in another window, say - as it is, or a
+            // new one on `url`
+            mount(id, url) {
+                webview.postMessage({type: "panelMount", payload: {id, url}});
+            },
+            // [{id, x, y, width, height, visible}]: where this page keeps them, in CSS px of the viewport
+            place(places) {
+                webview.postMessage({type: "panelPlace", payload: {places}});
+            },
+            // no longer here: it waits for a window to mount it, and closes if none does soon
+            release(id) {
+                webview.postMessage({type: "panelRelease", payload: {id}});
+            },
+            // closes it - its tab was closed
+            destroy(id) {
+                webview.postMessage({type: "panelDestroy", payload: {id}});
+            },
+            // [{x, y, width, height}]: what this page draws over its panels, cut out of them
+            occlude(rects) {
+                webview.postMessage({type: "panelOcclude", payload: {rects}});
+            },
+            // listener({id, png}): while a drag is over the window its panels are hidden, so what the page
+            // draws over them shows; it shows `png` (base64) in each one's place meanwhile, "" once it is back
+            onSnapshot: listener => listen("panelSnapshot", listener),
+            // listener({id}): a panel took the focus
+            onFocus: listener => listen("panelFocus", listener),
+            // listener({id, title}): a panel's page changed its title
+            onTitle: listener => listen("panelTitle", listener)
+        },
+        // whether moving this window by its title bar over another docks it there, as a torn-off tab's does
+        setDockable(dockable) {
+            webview.postMessage({type: "dockable", payload: {dockable: !!dockable}});
+        },
+        // listener({source, x, y} or null): a dockable window - `source` - is dragged over this one, the
+        // cursor at x, y in CSS px of the viewport; null as it leaves
+        onWindowDrag: listener => listen("windowDrag", listener),
+        // listener({source, x, y}): and let go there
+        onWindowDrop: listener => listen("windowDrop", listener),
+        popups,
         // what open() handed this window, null for one the native app opened
         state: opts.state,
         // {x, y, width, height, maximized}: the normal rect in physical pixels; null until the window reports it

@@ -41,7 +41,7 @@ with a leading `@N`: `vistactl @2 snapshot`.
 | `windows`, `select <N>` | the windows, by number; commands go to window N from now on |
 | `open [url] [--width W --height H]`, `close`, `quit` | a new window (selected, sized in CSS px); close this one; close all |
 | `navigate <url>`, `back`, `forward`, `reload` | and wait for the page to load |
-| `eval [--on <el> \| --frame <f>] <code>` | script in the main frame, as the DevTools console runs it: top-level `await`, user activation (so `showUnboundedElement()` works). Prints the result as JSON. With `--on`, `<code>` is a function called with the element; with `--frame`, it runs in that frame (its number in `frames`, or a part of its URL), cross-origin ones included |
+| `eval [--on <el> \| --frame <f>] <code>` | script in the main frame, as the DevTools console runs it: top-level `await`, user activation. Prints the result as JSON. With `--on`, `<code>` is a function called with the element; with `--frame`, it runs in that frame (its number in `frames`, or a part of its URL), cross-origin ones included |
 | `snapshot` | the accessibility tree, a `[uid]` per node, every frame nested in place under its `<iframe>`: same-origin, cross-origin, and cross-site ones in a process of their own |
 | `frames` | the frames, numbered, nested; cross-origin ones marked, and those in a process of their own: what `--frame` takes |
 | `click <el> [--double] [--right]`, `hover <el>`, `scroll <el> <dy> [dx]`, `drag <el> <el>` | mouse input |
@@ -97,15 +97,15 @@ and exits 1 on any.
 ## Notes
 
 - Input goes through DevTools (`Input.dispatchMouseEvent` / `dispatchKeyEvent`), hit-tested in the page,
-  so it doesn't need the window in front. It reaches an **unbounded popup** too, even past the window's
-  edge (verified on Edge 156: a click on an option below the window fired its `click`). `--native` on
+  so it doesn't need the window in front. It reaches the window's own page only: a **popup window**
+  (see `popup-windows.md`) is a WebView of its own, which `--native` input reaches. `--native` on
   `click`, `hover`, `scroll` and `drag` sends real mouse input to that point on screen instead, bringing
   the window to the front first (with an Alt tap, which the page sees as a keystroke). A native `drag`
   moves a few px before heading for its target, as a hand does: an OS drag whose first move already
   leaves the window never starts.
-- `screenshot` (DevTools) shows an open unbounded popup where it is in the page, clipped to the
-  viewport. `--screen` captures from the screen the window's client area and every visible window it
-  owns - so an unbounded popup past the window's edge - and whatever covers them.
+- `screenshot` (DevTools) shows the window's own page only. `--screen` captures from the screen the
+  window's client area and every visible window it owns - so its popup windows, past its edge too - and
+  whatever covers them.
 - A dialog blocks the page. The command that opened it succeeds, saying so; from then on every command
   that needs the page fails at once (rather than timing out) until `dialog` answers it. Dialogs are
   logged in `console` too.

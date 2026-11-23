@@ -1,5 +1,7 @@
 #pragma once
+#include <array>
 #include <atomic>
+#include <dcomp.h>
 #include <dwmapi.h>
 #include <functional>
 #include <future>
@@ -33,6 +35,10 @@ constexpr UINT_PTR SNAP_TIMER = 3;
 // not with SetCursorPos - and goes once the button is up, whether or not the page says so
 constexpr UINT DRAG_IMAGE_POLL_MS = 10;
 constexpr UINT_PTR DRAG_IMAGE_TIMER = 4;
+// How long a panel no window shows waits for one to take it - a tab torn off into a window still
+// opening, a window reloading - before it is closed
+constexpr UINT PANEL_GRACE_MS = 10000;
+constexpr UINT_PTR PANEL_TIMER = 5;
 
 // A window's normal (restored) rect in physical pixels, and whether it is maximized - what
 // Get/SetWindowPlacement keep, so a maximized window restores to the size it had
@@ -55,6 +61,21 @@ struct Options {
   // Non-empty: serves the REPL as \\.\pipe\vista-<repl>, through which an agent drives every window as
   // DevTools would - see docs/repl.md and vistactl. Once per process: windows created before it are left out
   std::wstring repl;
+  // Non-empty: a panel - a page shown in a dock panel of the app's windows, over the place their page
+  // keeps for it, rather than in a window of its own - by this id, unique in the process. It moves
+  // between windows live: reparented, never reloaded. See panel.cpp
+  std::wstring panel;
+};
+
+inline bool operator==(const RECT& a, const RECT& b) {
+  return a.left == b.left && a.top == b.top && a.right == b.right && a.bottom == b.bottom;
+}
+
+// Where a window's page wants one of its panels: in CSS px of its viewport, and whether it shows
+struct PanelPlace {
+  std::wstring id;
+  double x, y, width, height;
+  bool visible;
 };
 
 struct Task {
@@ -74,7 +95,7 @@ struct DragInfo {
 class WebView {
   friend class REPL;
 
-  // 1, 2, ... in order of creation: how the REPL names windows
+  // 1, 2, ... in order of creation: how the REPL names windows; panels count from 101
   const int id;
   // The REPL's, if it was started by the time this window was created; set once, in the constructor
   std::shared_ptr<DevTools> devtools;
@@ -114,8 +135,11 @@ class WebView {
   void post(std::function<void()> fn);  // postTask, for code outside webview.cpp
   void processTasks();
 
-  // A copy of the registry: every live window, in order of creation
+public:
+  // A copy of the registry: every live window, in order of creation - panels too
   static std::vector<WebView*> windows();
+
+private:
   // Owned by the registry until joinAll(), as a window opened from JS is
   static void adopt(std::unique_ptr<WebView> window);
   void postWndMsg(UINT msg, WPARAM wp, LPARAM lp);
@@ -123,6 +147,10 @@ class WebView {
   void setupWebResources(wil::com_ptr<ICoreWebView2_3> ext) const;
   void setupResourceHandler() const;
   void setupWebInterop(wil::com_ptr<ICoreWebView2_3> ext) const;
+  // UI thread: chrome.vista's script is in place for the documents to come - until it is, a navigation
+  // waits in pendingUrl, or its page would have no bridge
+  mutable bool interopReady = false;
+  mutable std::optional<std::wstring> pendingUrl;
 
   mutable std::unique_ptr<DragInfo> dragInfo;
   void dragStart(int startX, int startY) const;
@@ -166,6 +194,93 @@ class WebView {
   static LRESULT CALLBACK onDragImageMouse(int code, WPARAM wParam, LPARAM lParam);
   void checkSnap() const;  // SNAP_TIMER: closes the flyout once the pointer is off it and the button
 
+  // --- panels (panel.cpp) ---
+  bool isPanel() const { return !opts.panel.empty(); }
+  // A panel's: the hidden window it waits in while no window shows it, created with it
+  HWND holder = nullptr;
+  // A panel's, guarded by panelMutex: the window showing it - null while it waits - where in that
+  // window's client area (physical px), and whether its page wants it shown
+  WebView* panelHost = nullptr;
+  RECT panelRect{};
+  bool panelWanted = false;
+  // A panel's, on its own UI thread: what was last applied
+  std::vector<RECT> panelCut;
+  HWND createPanelWindow(int nWidth, int nHeight);
+  static LRESULT CALLBACK PanelProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lParam);
+  // the panel with that id, if one is open
+  static WebView* panelOf(const std::wstring& id);
+  // on the panel's own UI thread: into `parent` at `rect`, cut by `cut` (its own coordinates) - or,
+  // `parent` null, into its holder to wait
+  void applyPanel(HWND parent, RECT rect, bool visible, bool throttled, std::vector<RECT> cut);
+  void parkPanel();
+  void snapshotPanel(WebView* host) const;
+  // A window's, on its UI thread: its panels are held - hidden, a picture of each shown by the page
+  // instead - while a drag is over the window, so that the page's drop overlays show; and the
+  // rects (client px) its page draws over them, which are cut out of them
+  mutable bool holding = false;
+  mutable std::vector<RECT> occluders;
+  void mountPanel(const std::wstring& panelId, const std::wstring& url) const;
+  void placePanels(const std::vector<PanelPlace>& places) const;
+  void releasePanel(const std::wstring& panelId) const;
+  void destroyPanel(const std::wstring& panelId) const;
+  void occludePanels(const std::vector<RECT>& rects) const;
+  void holdPanels(bool hold) const;
+  // the panels this window shows - all of them let go, when it is reloaded or destroyed
+  std::vector<WebView*> panels() const;
+  void releasePanels(bool now) const;
+  void syncPanel(WebView* panel) const;
+  // A message for the page, from any thread
+  void postJson(std::wstring json) const;
+  // A panel's host, now
+  WebView* panelHostNow() const;
+
+  // A window moved by its title bar over another, which it may dock into (a window of tabs torn off,
+  // say): told to that one, which shows where it would dock; on release, it takes the window's panels
+  mutable bool dockable = false;          // UI thread: the page said its window docks into others
+  mutable WebView* dragOver = nullptr;    // UI thread: the window under the cursor, as last told
+  mutable WebView* tabOver = nullptr;     // UI thread: the window under a dragged tab, holding its panels
+  void trackWindowDrag(bool drop) const;
+  void trackTabDrag(HWND under, bool done) const;
+
+  // --- popup windows (popup.cpp) ---
+  // What the page opened with window.open("about:blank", "vista-popup:<name>"): a frameless, transparent
+  // window that never activates, owned by the page's window, holding the WebView the request was given -
+  // so its document is the opener's to fill. The WebView is visually hosted - drawn into a DirectComposition
+  // visual of that window, its mouse input sent to it from there - so it has no window of its own to take
+  // the focus when clicked. UI thread, as all of these
+  struct Popup {
+    std::wstring name;
+    HWND hwnd = nullptr;   // draws, the mouse going through it
+    HWND input = nullptr;  // over the content, owned by hwnd: takes the mouse for the WebView
+    wil::com_ptr<ICoreWebView2CompositionController> comp;
+    wil::com_ptr<ICoreWebView2Controller> ctrl;
+    wil::com_ptr<ICoreWebView2> view;
+    wil::com_ptr<IDCompositionDevice> dcomp;
+    wil::com_ptr<IDCompositionTarget> target;
+    wil::com_ptr<IDCompositionVisual> visual;
+    bool shown = false;
+    bool tracking = false;  // TrackMouseEvent armed, for the WM_MOUSELEAVE the WebView is told of
+    int clicks = 1;         // the press's click count: 2 for a double click's, and for its release
+  };
+  static LRESULT CALLBACK PopupProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lParam);
+  mutable std::vector<std::unique_ptr<Popup>> popups;
+  void setupPopups() const;
+  void openPopup(std::wstring name, wil::com_ptr<ICoreWebView2NewWindowRequestedEventArgs> request) const;
+  Popup* popupNamed(const std::wstring& name) const;
+  // `rect` [x, y, width, height] in CSS px of the viewport; none hides it
+  // x, y, width, height of the content, in CSS px of the view; then the bleed: the room all round it the
+  // window has too, for its shadow, that the mouse goes through
+  void placePopup(const std::wstring& name, std::optional<std::array<double, 5>> rect) const;
+  void hidePopups() const;
+  // the keyboard to that popup's page - the focus, its window activated - or, with none, back to this page
+  void focusPopup(const std::optional<std::wstring>& name) const;
+  void giveKeyboardBack() const;
+  void destroyPopup(const std::wstring& name) const;
+  void destroyPopups() const;
+  HWND popupOwner() const;
+  // CSS px of the viewport to physical px
+  double cssScale() const;
+
   // Opens another window at the cursor - or at `placement` - owned by the registry until joinAll()
   void open(int width, int height, std::wstring state, std::wstring url, std::optional<Placement> placement) const;
 
@@ -183,6 +298,10 @@ public:
   void navigateTo(const std::wstring& url);
   void join();
   void close();
+  int windowId() const { return id; }
+  bool isPanelWindow() const { return isPanel(); }
+  bool isClosed() const { return closed; }
+  HWND hostHwnd() const { return hWnd; }
 
   // Blocks until every window - including those opened from JS meanwhile - has closed
   static void joinAll();
