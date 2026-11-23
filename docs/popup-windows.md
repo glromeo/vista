@@ -34,6 +34,9 @@ chrome.vista.popups.place(name, null);                          // hidden
   it draws a new one. So wizkit empties a popup and waits two of its frames before hiding it.
 - The page keeps a popup window per depth (root, submenu, sub-submenu) between popups. Closing it
   (`popup.close()`, or the page going away) destroys it.
+- Tooltips get a popup window of their own (`<realm>-tip`), so a tooltip over an open menu leaves the
+  menu's windows alone. wizkit places it beside its trigger by script, on the side asked for, and flips
+  it where the screen's work area has no room.
 
 ## The windows (`src/popup.cpp`)
 
@@ -136,12 +139,19 @@ has it, and clears that on the popup window's `blur`.
     - Enter on Done closed the popover, and the trigger then had the keys again
 - Reload with a popup open: the popup is destroyed and no `VistaPopup` windows are left. The next popup
   opens fresh.
+- Tooltips, in the tooltip story and over an open menu:
+  - above and after their trigger, past the story's frame
+  - shown over an open menu, the menu stays open
+  - a dark panel's tokens carried into the tooltip's window
+- Not tried here: an IME (the machine has only en-GB input), and mixed DPI (it has one monitor).
 
 ## Limits
 
 - **Keyboard:** see "The keyboard" above. Keyboard-only users reach a Popover's fields with Tab from its
   trigger; a Menu's or Dropdown's items stay driven from the trigger, which keeps the keyboard.
 - **Mixed DPI:** a popup on another monitor than its window keeps the window's scale. Not tried yet.
+- **IME:** composition in a popup's text field goes through the popup's own WebView once it has the
+  keyboard. Not tried yet.
 - **The bleed hides nothing under it from the mouse,** but it does draw over it: 32 px all round in wizkit.
 - The REPL's DevTools input and `screenshot` reach the window's own page only. `--native` input and
   `screenshot --screen` reach popup windows. `eval` reaches a popup's document through
