@@ -8,12 +8,14 @@ function interop(opts) {
     // "popup") gives a frameless, transparent window that never takes the activation, whose document is this
     // page's to fill - same origin, same process - hidden until placed. place(name, {x, y, width, height}) shows
     // it there, in CSS px of the viewport, past the window's edges if need be; place(name, null) hides it.
+    // A popup goes over those shown before it as it shows; moved after that, it keeps its place among
+    // them unless rect.raise brings it over them again - a float pressed, over the other floats.
     // popup.close() lets it go; reloading the page lets them all go
     const popups = {
         prefix: "vista-popup:",
         place(name, rect) {
             const payload = {name};
-            if (rect) Object.assign(payload, {x: rect.x, y: rect.y, width: rect.width, height: rect.height, bleed: rect.bleed ?? 0});
+            if (rect) Object.assign(payload, {x: rect.x, y: rect.y, width: rect.width, height: rect.height, bleed: rect.bleed ?? 0, raise: !!rect.raise});
             webview.postMessage({type: "popupPlace", payload});
         },
         // the keyboard to that popup - a field in it clicked - or, with null, back to this page

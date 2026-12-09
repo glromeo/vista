@@ -11,6 +11,7 @@ does this whenever `chrome.vista.popups` is there. Without it, the popup stays i
 const popup = window.top.open("about:blank", "vista-popup:" + name, "popup");
 popup.document.body.append(content);  // the same nodes: listeners and state go with them
 chrome.vista.popups.place(name, {x, y, width, height, bleed});  // shown there
+chrome.vista.popups.place(name, {..., raise: true});            // and brought over the others
 chrome.vista.popups.place(name, null);                          // hidden
 ```
 
@@ -28,12 +29,15 @@ chrome.vista.popups.place(name, null);                          // hidden
   - `bleed` is the room around it, for what the content draws past its box (a shadow, a popover's
     arrow). The page lays the content out `bleed` px into the popup's document.
   - `place` brings the popup up over those shown before, so a submenu goes over its menu. Moving a popup
-    keeps its stacking.
+    keeps its stacking, unless `raise` is set: then it comes over the others again (a float pressed).
 - A hidden popup renders no frames: no `requestAnimationFrame`, no `ResizeObserver`. Synchronous layout
   (`offsetWidth`, `getBoundingClientRect`) still works. Shown again, it would show its last frame until
   it draws a new one. So wizkit empties a popup and waits two of its frames before hiding it.
 - The page keeps a popup window per depth (root, submenu, sub-submenu) between popups. Closing it
   (`popup.close()`, or the page going away) destroys it.
+- Floats get a popup window each (`<realm>-float-<id>`): a wizkit `DockLayout`'s floating stacks, as many
+  as there are, shown together. wizkit raises one when it is pressed, and keeps it where it is on the
+  screen as the page's window moves (it watches `screenX`/`screenY` and moves the float the other way).
 - Tooltips get a popup window of their own (`<realm>-tip`), so a tooltip over an open menu leaves the
   menu's windows alone. wizkit places it beside its trigger by script, on the side asked for, and flips
   it where the screen's work area has no room.
@@ -57,6 +61,14 @@ Each popup is two frameless top-level windows of class `VistaPopup`, on the open
 - A hit-test can't do this. `WM_NCHITTEST` returning `HTTRANSPARENT` hands the mouse on only to windows
   of the same thread. The opener's page is drawn in the browser's process, so a click in the bleed was
   lost.
+
+**Drops.** A visually hosted WebView has no window of its own for OLE to drop on, so it gets no HTML
+drag events by itself. The input window is registered (`RegisterDragDrop`) with a `PopupDropTarget`
+that hands each `IDropTarget` call to the WebView (`ICoreWebView2CompositionController3::DragEnter`,
+`DragOver`, `DragLeave`, `Drop`), the point in the popup window's client px. A dock tab dragged onto a
+float is then the float's page's to take. While a tab is dragged, a popup window under the cursor
+stands for the window that owns it (`WebView::ownerOfPopup`): it holds that window's panels, and it
+isn't another application's - the drag image's window doesn't take the drop there.
 
 **Neither window takes the activation or the focus**, so the keyboard stays in the opener's page:
 - Both have `WS_EX_NOACTIVATE`, and `MA_NOACTIVATE` on a click.
@@ -150,6 +162,7 @@ has it, and clears that on the popup window's `blur`.
 - **Keyboard:** see "The keyboard" above. Keyboard-only users reach a Popover's fields with Tab from its
   trigger; a Menu's or Dropdown's items stay driven from the trigger, which keeps the keyboard.
 - **Mixed DPI:** a popup on another monitor than its window keeps the window's scale. Not tried yet.
+- **Floats:** dragging a tab out of a float's window (a drag that starts in a popup) is not tried yet.
 - **IME:** composition in a popup's text field goes through the popup's own WebView once it has the
   keyboard. Not tried yet.
 - **The bleed hides nothing under it from the mouse,** but it does draw over it: 32 px all round in wizkit.

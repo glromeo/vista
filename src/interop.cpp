@@ -399,7 +399,8 @@ void WebView::onJsonWebMessage(const wchar_t *txt) const {
       const std::wstring name = toWide(payload["name"].GetString());
       if (payload.HasMember("width") && payload["width"].IsNumber()) {
         const double bleed = payload.HasMember("bleed") && payload["bleed"].IsNumber() ? std::max(0.0, payload["bleed"].GetDouble()) : 0.0;
-        placePopup(name, std::array{realOf(payload, "x"), realOf(payload, "y"), realOf(payload, "width"), realOf(payload, "height"), bleed});
+        const bool raise = payload.HasMember("raise") && payload["raise"].IsBool() && payload["raise"].GetBool();
+        placePopup(name, std::array{realOf(payload, "x"), realOf(payload, "y"), realOf(payload, "width"), realOf(payload, "height"), bleed}, raise);
       } else {
         placePopup(name, std::nullopt);
       }

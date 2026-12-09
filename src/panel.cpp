@@ -393,7 +393,8 @@ void WebView::trackWindowDrag(bool drop) const {
     DwmGetWindowAttribute(w, DWMWA_CLOAKED, &cloaked, sizeof cloaked);
     RECT r{};
     if (cloaked || !GetWindowRect(w, &r) || !PtInRect(&r, cursor)) continue;
-    target = windowOf(w);
+    // a popup - a float's window - stands for the window it is owned by
+    target = windowOf(ownerOfPopup(w));
     break;
   }
   const auto at = [&cursor](WebView* w) {

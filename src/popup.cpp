@@ -152,6 +152,42 @@ static LRESULT CALLBACK refuseFocus(int code, WPARAM wParam, LPARAM lParam) {
   return CallNextHookEx(nullptr, code, wParam, lParam);
 }
 
+HWND WebView::ownerOfPopup(HWND window) {
+  wchar_t name[32]{};
+  while (window && GetClassNameW(window, name, 32) && std::wstring_view(name) == cnVistaPopup) {
+    window = GetWindow(window, GW_OWNER);
+  }
+  return window;
+}
+
+// The drags over a popup's content - a dock tab dragged onto a float - for its WebView. Visually hosted,
+// the WebView has no window to be OLE's drop target: the input window over the content is, and hands
+// each call on (ICoreWebView2CompositionController3), the point in the WebView's client px - it fills
+// the popup window. A drop leaves the drag to the page, which moves the tab as it does in any window
+class PopupDropTarget : public RuntimeClass<RuntimeClassFlags<ClassicCom>, IDropTarget> {
+  HWND window;
+  wil::com_ptr<ICoreWebView2CompositionController3> comp;
+
+  POINT at(POINTL cursor) const {
+    POINT p{cursor.x, cursor.y};
+    ScreenToClient(window, &p);
+    return p;
+  }
+
+public:
+  PopupDropTarget(HWND window, wil::com_ptr<ICoreWebView2CompositionController3> comp) : window(window), comp(std::move(comp)) {}
+  STDMETHODIMP DragEnter(IDataObject* data, DWORD keys, POINTL cursor, DWORD* effect) override {
+    return comp->DragEnter(data, keys, at(cursor), effect);
+  }
+  STDMETHODIMP DragOver(DWORD keys, POINTL cursor, DWORD* effect) override {
+    return comp->DragOver(keys, at(cursor), effect);
+  }
+  STDMETHODIMP DragLeave() override { return comp->DragLeave(); }
+  STDMETHODIMP Drop(IDataObject* data, DWORD keys, POINTL cursor, DWORD* effect) override {
+    return comp->Drop(data, keys, at(cursor), effect);
+  }
+};
+
 // The window a popup is owned by: the page's own, or - for a panel - the window showing it now
 HWND WebView::popupOwner() const {
   HWND root = GetAncestor(hWnd, GA_ROOT);
@@ -234,6 +270,13 @@ void WebView::openPopup(std::wstring name, wil::com_ptr<ICoreWebView2NewWindowRe
                     }
                     raw->comp = composition;
                     raw->ctrl = raw->comp.query<ICoreWebView2Controller>();
+                    // OLE's drops on the input window, for the WebView; OleInitialize is counted, and
+                    // the drag image's window needs it on this thread too
+                    if (auto comp3 = raw->comp.try_query<ICoreWebView2CompositionController3>()) {
+                      OleInitialize(nullptr);
+                      auto target = Make<PopupDropTarget>(raw->hwnd, comp3);
+                      if (SUCCEEDED(RegisterDragDrop(raw->input, target.Get()))) raw->drop = target.Get();
+                    }
                     raw->ctrl->get_CoreWebView2(&raw->view);
                     raw->comp->put_RootVisualTarget(raw->visual.get());
                     raw->dcomp->Commit();
@@ -294,7 +337,7 @@ WebView::Popup* WebView::popupNamed(const std::wstring& name) const {
   return it == popups.end() ? nullptr : it->get();
 }
 
-void WebView::placePopup(const std::wstring& name, std::optional<std::array<double, 5>> rect) const {
+void WebView::placePopup(const std::wstring& name, std::optional<std::array<double, 5>> rect, bool raise) const {
   Popup* popup = popupNamed(name);
   if (!popup || !popup->ctrl) return;
   if (!rect) {
@@ -321,9 +364,9 @@ void WebView::placePopup(const std::wstring& name, std::optional<std::array<doub
   }
   if (auto c3 = popup->ctrl.try_query<ICoreWebView2Controller3>()) c3->put_RasterizationScale(GetDpiForWindow(hWnd) / 96.0);
   // on top of the popups shown before - a submenu over its menu - as it shows; moved after that, it
-  // keeps its place among them
+  // keeps its place among them, unless raised - a float pressed, over the other floats
   SetWindowPos(popup->hwnd, HWND_TOP, left, top, w, h,
-               SWP_NOACTIVATE | SWP_SHOWWINDOW | (popup->shown ? SWP_NOZORDER : 0));
+               SWP_NOACTIVATE | SWP_SHOWWINDOW | (popup->shown && !raise ? SWP_NOZORDER : 0));
   popup->ctrl->put_Bounds(RECT{0, 0, w, h});
   // created in a hidden window, its WebView starts out hidden: it would show nothing
   popup->ctrl->put_IsVisible(TRUE);
@@ -371,6 +414,7 @@ void WebView::destroyPopup(const std::wstring& name) const {
   popups.erase(it);
   if (keyboardPopup == popup->hwnd) giveKeyboardBack();
   if (IsWindow(popup->input)) SetWindowLongPtrW(popup->input, GWLP_USERDATA, 0);
+  if (popup->drop && IsWindow(popup->input)) RevokeDragDrop(popup->input);
   if (popup->ctrl) popup->ctrl->Close();
   if (IsWindow(popup->hwnd)) DestroyWindow(popup->hwnd);
   logger.info(L"Popup closed: " + name);

@@ -351,11 +351,14 @@ LRESULT CALLBACK WebView::onDragImageMouse(int code, WPARAM wParam, LPARAM lPara
 
 void WebView::followDragImage(POINT cursor) const {
   if (dragImageReleased) return;
-  HWND under = rootUnder(cursor, dragImageWindow);
+  // what is under the tab: a popup window - a float's, which takes tabs - stands for the window it is
+  // owned by, which holds its panels and isn't another application's
+  const HWND top = rootUnder(cursor, dragImageWindow), under = ownerOfPopup(top);
   // the window under the tab holds its panels, so its page's drop overlays show
   trackTabDrag(under, false);
-  // the picture shows off this window, and where the window would cut the page's tab, the same size
-  bool away = under != hWnd;
+  // the picture shows off this window - over a popup of its own too, which would cover the page's tab -
+  // and where the window would cut the page's tab, the same size
+  bool away = top != hWnd;
   if (RECT client{}; !away && dragImage && GetClientRect(hWnd, &client)) {
     MapWindowPoints(hWnd, nullptr, reinterpret_cast<POINT*>(&client), 2);
     const LONG left = cursor.x - dragImageAt.x, top = cursor.y - dragImageAt.y;

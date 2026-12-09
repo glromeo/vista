@@ -258,6 +258,8 @@ private:
     wil::com_ptr<IDCompositionDevice> dcomp;
     wil::com_ptr<IDCompositionTarget> target;
     wil::com_ptr<IDCompositionVisual> visual;
+    // the drags over the content - a dock tab - forwarded to the WebView: visually hosted, it gets none itself
+    wil::com_ptr<IDropTarget> drop;
     bool shown = false;
     bool tracking = false;  // TrackMouseEvent armed, for the WM_MOUSELEAVE the WebView is told of
     int clicks = 1;         // the press's click count: 2 for a double click's, and for its release
@@ -270,7 +272,8 @@ private:
   // `rect` [x, y, width, height] in CSS px of the viewport; none hides it
   // x, y, width, height of the content, in CSS px of the view; then the bleed: the room all round it the
   // window has too, for its shadow, that the mouse goes through
-  void placePopup(const std::wstring& name, std::optional<std::array<double, 5>> rect) const;
+  // `raise` brings it over the popups shown before it, as its first show does - a float pressed
+  void placePopup(const std::wstring& name, std::optional<std::array<double, 5>> rect, bool raise = false) const;
   void hidePopups() const;
   // the keyboard to that popup's page - the focus, its window activated - or, with none, back to this page
   void focusPopup(const std::optional<std::wstring>& name) const;
@@ -278,6 +281,9 @@ private:
   void destroyPopup(const std::wstring& name) const;
   void destroyPopups() const;
   HWND popupOwner() const;
+  // The window a popup window of this process - its drawing window or its input window - is owned by,
+  // through its owners; any other window as it is. A float's window is its page's, for a dragged tab
+  static HWND ownerOfPopup(HWND window);
   // CSS px of the viewport to physical px
   double cssScale() const;
 
